@@ -1,7 +1,7 @@
 import type { RestrictedCelExpression } from "./parser.js";
 import {
+  isJsonObject,
   RestrictedCelError,
-  type JsonObject,
   type JsonValue,
   type RestrictedCelValue,
 } from "./types.js";
@@ -207,8 +207,4 @@ function freezeJson<T extends JsonValue>(value: T): T {
     return value;
   }
   return Object.freeze(value);
-}
-
-function isJsonObject(value: JsonValue): value is JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }

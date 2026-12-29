@@ -1,5 +1,6 @@
 import {
   ProviderConfigService,
+  type PersonalProviderConfigRepository,
   type ProviderConfigLayerSnapshot,
   type ProviderConfigLayerUpdate,
 } from "@zcode/provider";
@@ -95,7 +96,8 @@ export class NodeProviderConfigRuntime {
       : this.#zcodeBuiltinSource.resolveActiveFilePath();
   }
 
-  get personalRepository(): import("@zcode/provider").PersonalProviderConfigRepository {
+  // 修复原因（2026-12-29）：getter 返回类型改用顶部类型导入，避免在成员签名里重复书写 import()。
+  get personalRepository(): PersonalProviderConfigRepository {
     return this.#personalRepository;
   }
 

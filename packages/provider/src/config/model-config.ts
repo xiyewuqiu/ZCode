@@ -1,5 +1,8 @@
-/* oxlint-disable eslint(max-lines) -- Model Config、嵌套 Overlay 与有序规则共同定义一份领域类型，暂不为行数拆散。 */
-import { ConfigOverlay, type ConfigValidationIssue } from "../config-overlay.js";
+import {
+  ConfigOverlay,
+  objectWithoutUndefined,
+  type ConfigValidationIssue,
+} from "../config-overlay.js";
 import type { z } from "zod";
 import {
   completeEnumOptionSpecDataSchema,
@@ -584,10 +587,4 @@ function toLimitOptionSpecConfig(
   return spec instanceof LimitOptionSpecConfig || spec == null
     ? spec
     : new LimitOptionSpecConfig(spec);
-}
-
-function objectWithoutUndefined<T extends object>(value: T): T {
-  return Object.fromEntries(
-    Object.entries(value).filter(([, fieldValue]) => fieldValue !== undefined),
-  ) as T;
 }

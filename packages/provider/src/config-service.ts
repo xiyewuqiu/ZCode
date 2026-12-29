@@ -1,4 +1,3 @@
-/* oxlint-disable eslint(max-lines) -- Provider/Model 的原子配置生命周期共享一次 Repository 更新边界，拆开会重复顺序与规范化逻辑。 */
 import type {
   ModelConfigRules,
   ModelId,
@@ -16,7 +15,7 @@ import {
   ProviderTemplateMap,
   resolveProviderTemplateName,
 } from "./config/index.js";
-import { resolveOwnedOrder } from "./owned-order.js";
+import { resolveOwnedOrder, uniqueInOrder } from "./owned-order.js";
 import type { ModelSelection } from "@zcode/shared/model-selection";
 import type { ProviderConfigSnapshot, ProviderSource } from "./sources.js";
 
@@ -262,7 +261,6 @@ export class ProviderConfigService implements ProviderSource<ProviderConfigSnaps
         providers,
         models: current.models,
         providerOrder: appendCurrentProviderOrder(
-          zcodeBuiltin.providers,
           providers,
           current.providerOrder,
           providerId,
@@ -285,11 +283,12 @@ export class ProviderConfigService implements ProviderSource<ProviderConfigSnaps
   async reorderPersonalProviders(
     providerIds: readonly ProviderId[],
   ): Promise<ProviderConfigLayerSnapshot> {
-    const zcodeBuiltin = await this.#zcodeBuiltinSource.read();
+    // 保留原有 Built-in Source 读取顺序；排序规范化本身只依赖 Personal 成员。
+    await this.#zcodeBuiltinSource.read();
     return this.#updatePersonal((current) => ({
       providers: current.providers,
       models: current.models,
-      providerOrder: normalizeProviderOrder(zcodeBuiltin.providers, current.providers, providerIds),
+      providerOrder: normalizeProviderOrder(current.providers, providerIds),
     }));
   }
 
@@ -777,17 +776,12 @@ function normalizeId(label: string, value: string): string {
   return normalized;
 }
 
-function uniqueInOrder<T extends string>(values: readonly T[]): T[] {
-  const result: T[] = [];
-  for (const value of values) if (!result.includes(value)) result.push(value);
-  return result;
-}
-
 function normalizeProviderOrder(
-  _zcodeBuiltinProviders: ProviderConfigMap,
   personalProviders: ProviderConfigMap,
   requested: readonly ProviderId[],
 ): ProviderId[] {
+  // 修复原因（2026-12-29）：排序只由 Personal 成员与请求顺序决定，去掉从未使用的 Built-in 参数，
+  // 避免调用方误以为 Built-in 顺序参与规范化。
   const personalIds = personalProviders
     .entries()
     .filter(([, config]) => config.group === "standard-personal")
@@ -796,17 +790,12 @@ function normalizeProviderOrder(
 }
 
 function appendCurrentProviderOrder(
-  zcodeBuiltinProviders: ProviderConfigMap,
   personalProviders: ProviderConfigMap,
   currentOrder: readonly ProviderId[] | undefined,
   addedProviderId: ProviderId,
 ): ProviderId[] {
-  const current = normalizeProviderOrder(
-    zcodeBuiltinProviders,
-    personalProviders,
-    currentOrder ?? [],
-  );
-  return normalizeProviderOrder(zcodeBuiltinProviders, personalProviders, [
+  const current = normalizeProviderOrder(personalProviders, currentOrder ?? []);
+  return normalizeProviderOrder(personalProviders, [
     ...current.filter((providerId) => providerId !== addedProviderId),
     addedProviderId,
   ]);

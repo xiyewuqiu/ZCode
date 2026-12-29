@@ -34,3 +34,9 @@ export class ModelOptionMapError extends Error {
     this.name = "ModelOptionMapError";
   }
 }
+
+// 修复原因（2026-12-29）：Compiler、Evaluator 与 Merge Patch 各自复制同一对象判定；
+// 统一由类型模块提供，语义保持“非 null 且非数组的对象”。
+export function isJsonObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}

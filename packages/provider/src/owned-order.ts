@@ -22,7 +22,9 @@ export function resolveOwnedOrder<T extends string>(
   ];
 }
 
-function uniqueInOrder<T extends string>(values: readonly T[]): T[] {
+// 修复原因（2026-12-29）：Resolver 与 Config Service 各自复制了一份相同去重逻辑；
+// 统一从排序模块复用，避免成员顺序规则出现多份实现。
+export function uniqueInOrder<T extends string>(values: readonly T[]): T[] {
   const seen = new Set<T>();
   const result: T[] = [];
   for (const value of values) {

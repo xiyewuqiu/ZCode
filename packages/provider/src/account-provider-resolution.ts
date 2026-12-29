@@ -118,7 +118,7 @@ export function resolveAccountProviderConfigs(
     const existing = resolvedByProviderId.get(providerId);
     if (existing) return existing;
     const configured = input.configuredProviders.get(providerId);
-    if (!configured || configured.access?.type !== "zhipu-account") return undefined;
+    if (!configured || !isAccountConstrainedProvider(configured)) return undefined;
     if (resolving.has(providerId)) {
       throw new Error(`Account Provider 权益继承存在循环: ${providerId}`);
     }
@@ -159,7 +159,7 @@ export function resolveAccountProviderConfigs(
 
   const resolved: Array<readonly [ProviderId, ProviderConfig]> = [];
   for (const [providerId, configured] of input.configuredProviders.entries()) {
-    if (configured.access?.type !== "zhipu-account") continue;
+    if (!isAccountConstrainedProvider(configured)) continue;
     const provider = resolveProvider(providerId);
     if (provider) resolved.push([providerId, provider]);
   }
@@ -198,6 +198,8 @@ function indexConnections(
   return result;
 }
 
+// 修复原因（2026-12-29）：账号 Provider 判定在解析与汇总两处重复，统一复用同一谓词，
+// 避免以后扩展 Account Access 类型时只改一处。
 function isAccountConstrainedProvider(config: ProviderConfig): boolean {
   return config.access?.type === "zhipu-account";
 }

@@ -1,4 +1,4 @@
-import { ModelOptionMapError, type JsonObject, type JsonValue } from "./types.js";
+import { isJsonObject, ModelOptionMapError, type JsonObject, type JsonValue } from "./types.js";
 
 export interface NamedJsonMergePatch {
   readonly option: string;
@@ -90,8 +90,4 @@ function cloneJson(value: JsonValue): JsonValue {
     });
   }
   return result;
-}
-
-function isJsonObject(value: JsonValue | undefined): value is JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }

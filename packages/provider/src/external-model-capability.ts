@@ -36,8 +36,9 @@ export interface ExternalModelCapability {
  * 能力查询接口。
  *
  * 故意做成对象而不是裸函数：宿主需要在配置热更新或目录刷新后替换实现，
- * 而 resolver 只持有一次引用。用接口能让「刷新」变成换一个 whose lookup，
+ * 而 resolver 只持有一次引用。用接口能让「刷新」变成换一个 lookup 实现，
  * 不必重建整个 Registry。
+ * 修复原因（2026-12-29）：原注释残留英文占位词，改为中文表述，语义未变。
  */
 export interface ExternalModelCapabilityLookup {
   lookup(modelId: string): ExternalModelCapability | null;

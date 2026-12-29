@@ -420,6 +420,25 @@ function bindAgentConnection(agent: IZCodeAgentService, connection: AgentConnect
   });
 }
 
+/**
+ * 修复原因（2026-12-29）：构造器重复展开 ProxyChannel.toService/getChannel；统一委托
+ * 同一代理入口，保持原赋值顺序与“可选频道仅严格 true 才创建”的判定。
+ */
+function channelServiceProxy<T extends object>(
+  channelClient: IChannelClient,
+  descriptor: { readonly channelName: string },
+): T {
+  return ProxyChannel.toService<T>(channelClient.getChannel(descriptor.channelName));
+}
+
+function optionalChannelServiceProxy<T extends object>(
+  channelClient: IChannelClient,
+  enabled: boolean | undefined,
+  descriptor: { readonly channelName: string },
+): T | undefined {
+  return enabled === true ? channelServiceProxy<T>(channelClient, descriptor) : undefined;
+}
+
 /** 通过 ChannelClient 创建类型安全的服务代理。 */
 export class RemoteServiceAccess implements IServiceAccessor {
   readonly windowProjectDirectory?: WindowProjectDirectoryServices;
@@ -492,205 +511,114 @@ export class RemoteServiceAccess implements IServiceAccessor {
     // 远端工作区的 project 必须保留 Source 语义；只有显式能力才创建完整窗口目录组。
     if (options.windowProjectDirectory === true) {
       this.windowProjectDirectory = {
-        projectService: ProxyChannel.toService(
-          channelClient.getChannel(IWindowProjectService.channelName),
-        ),
-        remoteProjectService: ProxyChannel.toService(
-          channelClient.getChannel(IWindowRemoteProjectService.channelName),
-        ),
-        changesService: ProxyChannel.toService(
-          channelClient.getChannel(IWindowProjectChangesService.channelName),
-        ),
+        projectService: channelServiceProxy<IWindowProjectService>(channelClient, IWindowProjectService),
+        remoteProjectService: channelServiceProxy<IWindowRemoteProjectService>(channelClient, IWindowRemoteProjectService),
+        changesService: channelServiceProxy<IWindowProjectChangesService>(channelClient, IWindowProjectChangesService),
       };
     }
-    this.fileService = ProxyChannel.toService<IFileService>(
-      channelClient.getChannel(IFileService.channelName),
-    );
+    this.fileService = channelServiceProxy<IFileService>(channelClient, IFileService);
     // Host 已注册 media-preview channel，但遗漏 renderer proxy 时，PreviewPane
     // 会静默回退到 8 MiB 的 file.readMediaPreview，导致大 MP4 无法打开。
-    this.mediaPreviewService = ProxyChannel.toService<IMediaPreviewService>(
-      channelClient.getChannel(IMediaPreviewService.channelName),
-    );
-    this.gitService = ProxyChannel.toService<IGitService>(
-      channelClient.getChannel(IGitService.channelName),
-    );
-    this.gitCheckpointService = ProxyChannel.toService<IGitCheckpointService>(
-      channelClient.getChannel(IGitCheckpointService.channelName),
-    );
-    this.systemService = ProxyChannel.toService<ISystemService>(
-      channelClient.getChannel(ISystemService.channelName),
-    );
-    this.terminalService = ProxyChannel.toService<ITerminalService>(
-      channelClient.getChannel(ITerminalService.channelName),
-    );
-    this.settingService = ProxyChannel.toService<ISettingService>(
-      channelClient.getChannel(ISettingService.channelName),
-    );
-    this.onboardingRecordService = ProxyChannel.toService<IOnboardingRecordService>(
-      channelClient.getChannel(IOnboardingRecordService.channelName),
-    );
-    this.credentialService = ProxyChannel.toService<ICredentialService>(
-      channelClient.getChannel(ICredentialService.channelName),
-    );
-    this.broadcastService = ProxyChannel.toService<IBroadcastService>(
-      channelClient.getChannel(IBroadcastService.channelName),
-    );
-    this.zcodeTaskService = ProxyChannel.toService<IZCodeTaskService>(
-      channelClient.getChannel(IZCodeTaskService.channelName),
-    );
-    this.windowControllerService = ProxyChannel.toService<IWindowControllerService>(
-      channelClient.getChannel(IWindowControllerService.channelName),
-    );
-    const agent = ProxyChannel.toService<IZCodeAgentService>(
-      channelClient.getChannel(IZCodeAgentService.channelName),
-    );
+    this.mediaPreviewService = channelServiceProxy<IMediaPreviewService>(channelClient, IMediaPreviewService);
+    this.gitService = channelServiceProxy<IGitService>(channelClient, IGitService);
+    this.gitCheckpointService = channelServiceProxy<IGitCheckpointService>(channelClient, IGitCheckpointService);
+    this.systemService = channelServiceProxy<ISystemService>(channelClient, ISystemService);
+    this.terminalService = channelServiceProxy<ITerminalService>(channelClient, ITerminalService);
+    this.settingService = channelServiceProxy<ISettingService>(channelClient, ISettingService);
+    this.onboardingRecordService = channelServiceProxy<IOnboardingRecordService>(channelClient, IOnboardingRecordService);
+    this.credentialService = channelServiceProxy<ICredentialService>(channelClient, ICredentialService);
+    this.broadcastService = channelServiceProxy<IBroadcastService>(channelClient, IBroadcastService);
+    this.zcodeTaskService = channelServiceProxy<IZCodeTaskService>(channelClient, IZCodeTaskService);
+    this.windowControllerService = channelServiceProxy<IWindowControllerService>(channelClient, IWindowControllerService);
+    const agent = channelServiceProxy<IZCodeAgentService>(channelClient, IZCodeAgentService);
     // Host 内部的透明 relay 不属于 Surface，不能替下游另做一次握手或改写其身份。
     this.zcodeAgentService = connection ? bindAgentConnection(agent, connection) : agent;
-    this.remoteProjectService = ProxyChannel.toService<IRemoteProjectService>(
-      channelClient.getChannel(IRemoteProjectService.channelName),
-    );
-    this.taskGroupService = ProxyChannel.toService<ITaskGroupService>(
-      channelClient.getChannel(ITaskGroupService.channelName),
-    );
-    this.projectService = ProxyChannel.toService<IProjectService>(
-      channelClient.getChannel(IProjectService.channelName),
-    );
+    this.remoteProjectService = channelServiceProxy<IRemoteProjectService>(channelClient, IRemoteProjectService);
+    this.taskGroupService = channelServiceProxy<ITaskGroupService>(channelClient, ITaskGroupService);
+    this.projectService = channelServiceProxy<IProjectService>(channelClient, IProjectService);
     // 代理对象不能证明远端注册了频道；只在桌面 base 明确提供能力时创建，避免远程/手机误订阅。
-    this.managedWorktreeService = options.managedWorktreeService === true
-      ? ProxyChannel.toService<IManagedWorktreeService>(
-          channelClient.getChannel(IManagedWorktreeService.channelName),
-        )
-      : undefined;
+    this.managedWorktreeService = optionalChannelServiceProxy<IManagedWorktreeService>(
+      channelClient,
+      options.managedWorktreeService,
+      IManagedWorktreeService,
+    );
     // 设备级管理（设置页 Worktrees）：本机 base 与声明了能力的远端 source-settings 才创建。
-    this.managedWorktreeInventoryService = options.managedWorktreeInventoryService === true
-      ? ProxyChannel.toService<IManagedWorktreeInventoryService>(
-          channelClient.getChannel(IManagedWorktreeInventoryService.channelName),
-        )
-      : undefined;
-    this.zcodeSessionService = ProxyChannel.toService<IZCodeSessionService>(
-      channelClient.getChannel(IZCodeSessionService.channelName),
-    );
-    this.cuaPermissionService = ProxyChannel.toService<ICuaPermissionService>(
-      channelClient.getChannel(ICuaPermissionService.channelName),
-    );
-    this.botsService = ProxyChannel.toService<IBotsService>(
-      channelClient.getChannel(IBotsService.channelName),
-    );
-    this.fileWatcherService = ProxyChannel.toService<IFileWatcherService>(
-      channelClient.getChannel(IFileWatcherService.channelName),
-    );
-    this.providerSettingsService = ProxyChannel.toService<IProviderSettingsService>(
-      channelClient.getChannel(IProviderSettingsService.channelName),
-    );
-    this.modelSelectionService = ProxyChannel.toService<IModelSelectionService>(
-      channelClient.getChannel(IModelSelectionService.channelName),
-    );
+    this.managedWorktreeInventoryService =
+      optionalChannelServiceProxy<IManagedWorktreeInventoryService>(
+        channelClient,
+        options.managedWorktreeInventoryService,
+        IManagedWorktreeInventoryService,
+      );
+    this.zcodeSessionService = channelServiceProxy<IZCodeSessionService>(channelClient, IZCodeSessionService);
+    this.cuaPermissionService = channelServiceProxy<ICuaPermissionService>(channelClient, ICuaPermissionService);
+    this.botsService = channelServiceProxy<IBotsService>(channelClient, IBotsService);
+    this.fileWatcherService = channelServiceProxy<IFileWatcherService>(channelClient, IFileWatcherService);
+    this.providerSettingsService = channelServiceProxy<IProviderSettingsService>(channelClient, IProviderSettingsService);
+    this.modelSelectionService = channelServiceProxy<IModelSelectionService>(channelClient, IModelSelectionService);
     Object.defineProperty(this, "providerProvisioningTargetService", {
-      value: ProxyChannel.toService<IProviderProvisioningTargetService>(
-        channelClient.getChannel(IProviderProvisioningTargetService.channelName),
+      value: channelServiceProxy<IProviderProvisioningTargetService>(
+        channelClient,
+        IProviderProvisioningTargetService,
       ),
       enumerable: false,
     });
-    this.sourceServerWorkspaceService = ProxyChannel.toService<ISourceServerWorkspaceService>(
-      channelClient.getChannel(ISourceServerWorkspaceService.channelName),
-    );
+    this.sourceServerWorkspaceService = channelServiceProxy<ISourceServerWorkspaceService>(channelClient, ISourceServerWorkspaceService);
     // Bug 原因：ProxyChannel 是惰性的，无论服务端是否注册 channel 都能构造出“看似存在”
     // 的对象，optional 合同因此在首次调用时才失败。scope 创建时必须显式声明能力。
-    this.sourceServerManagementService = options.sourceServerManagementService === true
-      ? ProxyChannel.toService<ISourceServerManagementService>(
-          channelClient.getChannel(ISourceServerManagementService.channelName),
-        )
-      : undefined;
-    this.deviceSyncStateService = options.deviceSyncStateService === true
-      ? ProxyChannel.toService<IDeviceSyncStateService>(
-          channelClient.getChannel(IDeviceSyncStateService.channelName),
-        )
-      : undefined;
-    this.extensionsService = options.extensionsService === true
-      ? ProxyChannel.toService<IExtensionsService>(
-          channelClient.getChannel(IExtensionsService.channelName),
-        )
-      : undefined;
+    this.sourceServerManagementService =
+      optionalChannelServiceProxy<ISourceServerManagementService>(
+        channelClient,
+        options.sourceServerManagementService,
+        ISourceServerManagementService,
+      );
+    this.deviceSyncStateService = optionalChannelServiceProxy<IDeviceSyncStateService>(
+      channelClient,
+      options.deviceSyncStateService,
+      IDeviceSyncStateService,
+    );
+    this.extensionsService = optionalChannelServiceProxy<IExtensionsService>(channelClient, options.extensionsService, IExtensionsService);
     // 扩展视图门面与扩展门面同一开关：同一个 Window Host 服务，只是另一个频道（§8）。
-    this.extensionViewsService = options.extensionsService === true
-      ? ProxyChannel.toService<IExtensionViewsService>(
-          channelClient.getChannel(IExtensionViewsService.channelName),
-        )
-      : undefined;
+    this.extensionViewsService = optionalChannelServiceProxy<IExtensionViewsService>(
+      channelClient,
+      options.extensionsService,
+      IExtensionViewsService,
+    );
     // 扩展授权门面与扩展门面同一开关（§17.7）：只在桌面 base 连接打开，不进手机白名单。
-    this.extensionGrantsService = options.extensionsService === true
-      ? ProxyChannel.toService<IExtensionGrantsService>(
-          channelClient.getChannel(IExtensionGrantsService.channelName),
-        )
-      : undefined;
+    this.extensionGrantsService = optionalChannelServiceProxy<IExtensionGrantsService>(
+      channelClient,
+      options.extensionsService,
+      IExtensionGrantsService,
+    );
     // 与设备同步状态同属数据同步页的本机 Host 服务：同一开关（只在桌面 base 连接打开）。
-    this.providerProvisioningStatusService = options.deviceSyncStateService === true
-      ? ProxyChannel.toService<IProviderProvisioningStatusService>(
-          channelClient.getChannel(IProviderProvisioningStatusService.channelName),
-        )
-      : undefined;
-    this.usageStatsService = ProxyChannel.toService<IUsageStatsService>(
-      channelClient.getChannel(IUsageStatsService.channelName),
+    this.providerProvisioningStatusService =
+      optionalChannelServiceProxy<IProviderProvisioningStatusService>(
+        channelClient,
+        options.deviceSyncStateService,
+        IProviderProvisioningStatusService,
+      );
+    this.usageStatsService = channelServiceProxy<IUsageStatsService>(channelClient, IUsageStatsService);
+    this.skillsService = channelServiceProxy<ISkillsService>(channelClient, ISkillsService);
+    this.skillSyncService = channelServiceProxy<ISkillSyncService>(channelClient, ISkillSyncService);
+    this.mcpSyncService = channelServiceProxy<IMcpSyncService>(channelClient, IMcpSyncService);
+    this.genUiService = channelServiceProxy<IGenUiService>(channelClient, IGenUiService);
+    this.pluginUiBridgeService = channelServiceProxy<IPluginUiBridgeService>(channelClient, IPluginUiBridgeService);
+    this.pluginUiSamplingService = channelServiceProxy<IPluginUiSamplingService>(channelClient, IPluginUiSamplingService);
+    this.pluginUiAppToolsService = channelServiceProxy<IPluginUiAppToolsService>(channelClient, IPluginUiAppToolsService);
+    this.pluginSyncService = channelServiceProxy<IPluginSyncService>(channelClient, IPluginSyncService);
+    this.userConfigSyncService = channelServiceProxy<IUserConfigSyncService>(channelClient, IUserConfigSyncService);
+    this.pluginsService = channelServiceProxy<IPluginsService>(channelClient, IPluginsService);
+    this.pluginManagementService = channelServiceProxy<IPluginManagementService>(channelClient, IPluginManagementService);
+    this.subagentsService = channelServiceProxy<ISubagentsService>(channelClient, ISubagentsService);
+    this.commandsService = channelServiceProxy<ICommandsService>(channelClient, ICommandsService);
+    this.hooksService = channelServiceProxy<IHooksService>(channelClient, IHooksService);
+    this.memoryService = channelServiceProxy<IMemoryService>(channelClient, IMemoryService);
+    this.outputStyleService = channelServiceProxy<IOutputStyleService>(channelClient, IOutputStyleService);
+    this.settingsSyncService = channelServiceProxy<ISettingsSyncService>(channelClient, ISettingsSyncService);
+    this.promptAttachmentTransferService = channelServiceProxy<IPromptAttachmentTransferService>(
+      channelClient,
+      IPromptAttachmentTransferService,
     );
-    this.skillsService = ProxyChannel.toService<ISkillsService>(
-      channelClient.getChannel(ISkillsService.channelName),
-    );
-    this.skillSyncService = ProxyChannel.toService<ISkillSyncService>(
-      channelClient.getChannel(ISkillSyncService.channelName),
-    );
-    this.mcpSyncService = ProxyChannel.toService<IMcpSyncService>(
-      channelClient.getChannel(IMcpSyncService.channelName),
-    );
-    this.genUiService = ProxyChannel.toService<IGenUiService>(
-      channelClient.getChannel(IGenUiService.channelName),
-    );
-    this.pluginUiBridgeService = ProxyChannel.toService<IPluginUiBridgeService>(
-      channelClient.getChannel(IPluginUiBridgeService.channelName),
-    );
-    this.pluginUiSamplingService = ProxyChannel.toService<IPluginUiSamplingService>(
-      channelClient.getChannel(IPluginUiSamplingService.channelName),
-    );
-    this.pluginUiAppToolsService = ProxyChannel.toService<IPluginUiAppToolsService>(
-      channelClient.getChannel(IPluginUiAppToolsService.channelName),
-    );
-    this.pluginSyncService = ProxyChannel.toService<IPluginSyncService>(
-      channelClient.getChannel(IPluginSyncService.channelName),
-    );
-    this.userConfigSyncService = ProxyChannel.toService<IUserConfigSyncService>(
-      channelClient.getChannel(IUserConfigSyncService.channelName),
-    );
-    this.pluginsService = ProxyChannel.toService<IPluginsService>(
-      channelClient.getChannel(IPluginsService.channelName),
-    );
-    this.pluginManagementService = ProxyChannel.toService<IPluginManagementService>(
-      channelClient.getChannel(IPluginManagementService.channelName),
-    );
-    this.subagentsService = ProxyChannel.toService<ISubagentsService>(
-      channelClient.getChannel(ISubagentsService.channelName),
-    );
-    this.commandsService = ProxyChannel.toService<ICommandsService>(
-      channelClient.getChannel(ICommandsService.channelName),
-    );
-    this.hooksService = ProxyChannel.toService<IHooksService>(
-      channelClient.getChannel(IHooksService.channelName),
-    );
-    this.memoryService = ProxyChannel.toService<IMemoryService>(
-      channelClient.getChannel(IMemoryService.channelName),
-    );
-    this.outputStyleService = ProxyChannel.toService<IOutputStyleService>(
-      channelClient.getChannel(IOutputStyleService.channelName),
-    );
-    this.settingsSyncService = ProxyChannel.toService<ISettingsSyncService>(
-      channelClient.getChannel(ISettingsSyncService.channelName),
-    );
-    this.promptAttachmentTransferService = ProxyChannel.toService<IPromptAttachmentTransferService>(
-      channelClient.getChannel(IPromptAttachmentTransferService.channelName),
-    );
-    this.contextService = ProxyChannel.toService<IContextService>(
-      channelClient.getChannel(IContextService.channelName),
-    );
-    this.promptEnhancerService = ProxyChannel.toService<IPromptEnhancerService>(
-      channelClient.getChannel(IPromptEnhancerService.channelName),
-    );
+    this.contextService = channelServiceProxy<IContextService>(channelClient, IContextService);
+    this.promptEnhancerService = channelServiceProxy<IPromptEnhancerService>(channelClient, IPromptEnhancerService);
   }
 }

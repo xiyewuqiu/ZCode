@@ -1,5 +1,5 @@
-/* oxlint-disable eslint(max-lines) -- Settings/Selection Facade 共享同一套 Registry 投影与写入边界。 */
 import type { ConfigValidationIssue } from "./config-overlay.js";
+import type { AccountProviderState, AccountProviderStates } from "./account-provider-state.js";
 import type { ProviderModelMembership } from "./config-service.js";
 import type {
   ModelConfig,
@@ -163,10 +163,15 @@ export interface ProviderSettingsProviderView extends Pick<
   "providerName" | "templateId"
 > {
   readonly enabled: boolean;
-  readonly accountState?: import("./account-provider-state.js").AccountProviderState;
+  readonly accountState?: AccountProviderState;
   readonly providerId: ProviderId;
   /** 当前 Effective Config 是否已经进入 Registry，可用于模型选择和创建。 */
   readonly executable: boolean;
+  /**
+   * 只读 Template 继承来源；Template 实例创建前没有该字段。
+   * 修复原因（2026-12-29）：运行时 Settings View 已投影 templateConfig，类型声明补齐该只读字段。
+   */
+  readonly templateConfig?: ProviderConfigObject;
   readonly effectiveBuiltinConfig?: ProviderConfigObject;
   readonly personalConfig?: ProviderConfigObject;
   readonly effectiveConfig: ProviderConfigObject;
@@ -663,7 +668,7 @@ function createProviderSettingsView(input: {
   personalProviders: ProviderRegistryServiceSnapshot["config"]["personalProviders"];
   personalModels: ProviderRegistryServiceSnapshot["config"]["personalModels"];
   resolution: ProviderConfigResolution;
-  accountStates?: import("./account-provider-state.js").AccountProviderStates;
+  accountStates?: AccountProviderStates;
 }): ProviderSettingsView {
   const executableProviderIds = new Set(
     input.resolution.registryProviders.map((provider) => provider.providerId),
@@ -718,7 +723,7 @@ function createProviderSettingsView(input: {
   const visibleProviders = input.resolution.resolvedProviders.filter(
     (provider) => provider.config.visibility !== "hidden",
   );
-  const configuredProviders = visibleProviders;
+  // 修复原因（2026-12-29）：View 已按可见性过滤，去掉无语义的中间别名，直接投影 providers 与顺序。
   return Object.freeze({
     revision: input.revision,
     providerTemplates: Object.freeze(
@@ -733,10 +738,10 @@ function createProviderSettingsView(input: {
         ),
     ),
     providerOrder: Object.freeze(
-      configuredProviders
+      visibleProviders
         .filter((provider) => provider.config.group === "standard-personal")
         .map((provider) => provider.providerId),
     ),
-    providers: Object.freeze(configuredProviders.map(projectProvider)),
+    providers: Object.freeze(visibleProviders.map(projectProvider)),
   });
 }

@@ -5,6 +5,9 @@ import { decodeZCodeBuiltinRelease, type ZCodeBuiltinRelease } from "./zcode-bui
 const REFRESH_INTERVAL_DEFAULT_SECONDS = 3600;
 const REFRESH_INTERVAL_MIN_SECONDS = 60;
 const REFRESH_INTERVAL_MAX_SECONDS = 3600;
+// 修复原因（2026-12-29）：下载总预算与响应体上限改为具名常量，避免魔法数字埋在流程中。
+const DOWNLOAD_TIMEOUT_MS = 20_000;
+const MAX_BODY_BYTES = 10_000_000;
 
 function resolveClientConfigRefreshIntervalMs(configs: unknown): number {
   const value =
@@ -79,7 +82,7 @@ export async function downloadZCodeBuiltinRelease(
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, 20_000);
+  }, DOWNLOAD_TIMEOUT_MS);
   timer.unref?.();
   const signal = options.signal
     ? AbortSignal.any([controller.signal, options.signal])
@@ -152,7 +155,7 @@ export async function downloadZCodeBuiltinRelease(
         const part = await abortable(reader.read(), signal);
         if (part.done) break;
         bytes += part.value.byteLength;
-        if (bytes > 10_000_000) throw new DownloadBoundaryError("body limit exceeded");
+        if (bytes > MAX_BODY_BYTES) throw new DownloadBoundaryError("body limit exceeded");
         chunks.push(decoder.decode(part.value, { stream: true }));
       }
       chunks.push(decoder.decode());

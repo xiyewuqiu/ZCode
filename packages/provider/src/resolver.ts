@@ -1,4 +1,3 @@
-/* oxlint-disable eslint(max-lines) -- Resolver 同时产出 Settings 分层结果与唯一 Registry 完整类型证明。 */
 import type { z } from "zod";
 import type { completeModelConfigDataSchema } from "@zcode/shared/model-config";
 import type {
@@ -22,7 +21,7 @@ import {
 } from "./config/index.js";
 import { applyExternalModelCapability } from "./external-model-capability.js";
 import type { ExternalModelCapabilityLookup } from "./external-model-capability.js";
-import { resolveOwnedOrder } from "./owned-order.js";
+import { resolveOwnedOrder, uniqueInOrder } from "./owned-order.js";
 import type { AccountProviderStates } from "./account-provider-state.js";
 
 export type RegistryZhipuAccountAccessConfig = ZhipuAccountAccessConfig &
@@ -394,15 +393,6 @@ export class ProviderConfigResolver {
       issues: Object.freeze(issues),
     });
   }
-}
-
-function uniqueInOrder(modelIds: readonly ModelId[]): readonly ModelId[] {
-  const seen = new Set<ModelId>();
-  return modelIds.filter((modelId) => {
-    if (seen.has(modelId)) return false;
-    seen.add(modelId);
-    return true;
-  });
 }
 
 /**

@@ -2,6 +2,7 @@ import { evaluateRestrictedCel } from "./evaluator.js";
 import { parseRestrictedCel, type RestrictedCelExpression } from "./parser.js";
 import { tokenizeRestrictedCel } from "./tokenizer.js";
 import {
+  isJsonObject,
   RestrictedCelError,
   type JsonObject,
   type ModelOptionName,
@@ -85,8 +86,4 @@ function assertObjectResultExpression(expression: RestrictedCelExpression): void
     return;
   }
   throw new RestrictedCelError("model option map must return a JSON object", expression.offset);
-}
-
-function isJsonObject(value: unknown): value is JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }

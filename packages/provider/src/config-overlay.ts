@@ -44,3 +44,11 @@ export function requiredFieldIssue(path: readonly string[], field: string): Conf
     message: `缺少必填配置 ${[...path, field].join(".")}`,
   };
 }
+
+// 修复原因（2026-12-29）：Model/Provider 配置序列化重复维护同一 undefined 过滤逻辑，
+// 统一放在 Overlay 公共工具中，避免两份实现漂移。
+export function objectWithoutUndefined<T extends object>(value: T): T {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, fieldValue]) => fieldValue !== undefined),
+  ) as T;
+}

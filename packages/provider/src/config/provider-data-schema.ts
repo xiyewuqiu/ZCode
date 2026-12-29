@@ -115,8 +115,9 @@ export const providerConfigDataSchema = z
     /**
      * 目录尚未收录、但确认在售的模型。
      *
-     * 名单以目录派生为主（见 resolver 的 resolveBuiltinModelIds），这里只放
+     * 名单以目录派生为主（见 resolver 的 resolveSelectableModelIds），这里只放
      * 目录查不到的例外。这样上游发的新模型不必有人改 JSON 就能出现在列表里。
+     * 修复原因（2026-12-29）：旧注释引用的 resolveBuiltinModelIds 已不存在，改指现行入口。
      */
     catalogModelExceptions: modelIdsDataSchema,
     personalModelIds: modelIdsDataSchema,
