@@ -39,7 +39,6 @@ import {
 } from "#session-control/contract/results";
 import {
   assertOutputAuthorized,
-  assertOutputScope,
   assertOutputSession,
   projectScope,
   scopeAllows,
@@ -47,6 +46,10 @@ import {
 } from "#session-control/domain/reference-scope";
 import {
   assertActive,
+  assertCreatedSessionResult,
+  assertForkedSessionResult,
+  assertReadView,
+  assertSentSessionResult,
   authorize,
   parseInput,
   parseOutput,
@@ -65,6 +68,71 @@ function assertSearchScope(search: AppSearchScope, grants: readonly AccessGrant<
     throw new SessionControlError("invalid_output", "Owner returned an unauthorized search scope");
 }
 
+async function runListProjects(
+  ports: AppSessionControlDependencies,
+  ctx: AppTrustedContext,
+  raw: unknown,
+) {
+  const input = parseInput(appListProjectsInputSchema, raw);
+  assertActive(ctx);
+  // 仅 workspace 范围不能用于发现项目。
+  const scopes = (ctx.discoveryScopes ?? ctx.allowedScopes).filter(
+    (scope) => scope.scope === "host" || scope.scope === "project",
+  );
+  const grants = await Promise.all(
+    scopes.map((scope) => authorize(ports.access, ctx, "listProjects", scope)),
+  );
+  const result = parseOutput(
+    listProjectsResultSchema,
+    await ports.projects.listProjects(ctx, input, grants),
+  );
+  assertActive(ctx);
+  assertSearchScope(result.searchScope, grants);
+  for (const item of result.projects) {
+    if (
+      !result.searchScope.scopes.some((scope) => scopeAllows(scope, projectScope(item.project)))
+    )
+      throw new SessionControlError("invalid_output", "Owner returned an unauthorized project");
+  }
+  return result;
+}
+
+async function runListSessions(
+  ports: AppSessionControlDependencies,
+  ctx: AppTrustedContext,
+  raw: unknown,
+) {
+  const input = parseInput(appListSessionsInputSchema, raw);
+  assertActive(ctx);
+  // 修复原因：默认补调用者项目会在标题匹配前漏掉其他项目；只按显式项目收窄发现范围。
+  const scopes: readonly AppScope[] = input.project
+    ? [projectScope(input.project)]
+    : (ctx.discoveryScopes ?? ctx.allowedScopes);
+  const grants = await Promise.all(
+    scopes.map((scope) => authorize(ports.access, ctx, "listSessions", scope)),
+  );
+  const result = parseOutput(
+    appListSessionsResultSchema,
+    await ports.sessions.listSessions(ctx, input, grants),
+  );
+  assertActive(ctx);
+  assertSearchScope(result.searchScope, grants);
+  for (const item of result.sessions) {
+    // 只在输出复验时使用实际成功搜索范围，不改写 owner 收到的操作权限。
+    assertOutputAuthorized(item.session, { ...ctx, allowedScopes: result.searchScope.scopes });
+    const classified = item.session.project;
+    if (
+      classified &&
+      !result.searchScope.scopes.some((scope) => scopeAllows(scope, projectScope(classified)))
+    )
+      throw new SessionControlError(
+        "invalid_output",
+        "Unclassified workspace query returned a project session",
+      );
+  }
+  return result;
+}
+
 /** 装配 App 用例；列表发现、会话操作与导航分别交给已授权的 Host 端口。 */
 export function createAppSessionControl(ports: AppSessionControlDependencies): AppSessionControl {
   const accessSession = (
@@ -77,61 +145,8 @@ export function createAppSessionControl(ports: AppSessionControlDependencies): A
     input: T,
   ) => resolveTarget(ctx, input, (sessionId) => ports.sessions.resolveSession(ctx, sessionId));
   return {
-    async listProjects(ctx, raw) {
-      const input = parseInput(appListProjectsInputSchema, raw);
-      assertActive(ctx);
-      // 仅 workspace 范围不能用于发现项目。
-      const scopes = (ctx.discoveryScopes ?? ctx.allowedScopes).filter(
-        (scope) => scope.scope === "host" || scope.scope === "project",
-      );
-      const grants = await Promise.all(
-        scopes.map((scope) => authorize(ports.access, ctx, "listProjects", scope)),
-      );
-      const result = parseOutput(
-        listProjectsResultSchema,
-        await ports.projects.listProjects(ctx, input, grants),
-      );
-      assertActive(ctx);
-      assertSearchScope(result.searchScope, grants);
-      for (const item of result.projects) {
-        if (
-          !result.searchScope.scopes.some((scope) => scopeAllows(scope, projectScope(item.project)))
-        )
-          throw new SessionControlError("invalid_output", "Owner returned an unauthorized project");
-      }
-      return result;
-    },
-    async listSessions(ctx, raw) {
-      const input = parseInput(appListSessionsInputSchema, raw);
-      assertActive(ctx);
-      // 修复原因：默认补调用者项目会在标题匹配前漏掉其他项目；只按显式项目收窄发现范围。
-      const scopes: readonly AppScope[] = input.project
-        ? [projectScope(input.project)]
-        : (ctx.discoveryScopes ?? ctx.allowedScopes);
-      const grants = await Promise.all(
-        scopes.map((scope) => authorize(ports.access, ctx, "listSessions", scope)),
-      );
-      const result = parseOutput(
-        appListSessionsResultSchema,
-        await ports.sessions.listSessions(ctx, input, grants),
-      );
-      assertActive(ctx);
-      assertSearchScope(result.searchScope, grants);
-      for (const item of result.sessions) {
-        // 只在输出复验时使用实际成功搜索范围，不改写 owner 收到的操作权限。
-        assertOutputAuthorized(item.session, { ...ctx, allowedScopes: result.searchScope.scopes });
-        const classified = item.session.project;
-        if (
-          classified &&
-          !result.searchScope.scopes.some((scope) => scopeAllows(scope, projectScope(classified)))
-        )
-          throw new SessionControlError(
-            "invalid_output",
-            "Unclassified workspace query returned a project session",
-          );
-      }
-      return result;
-    },
+    async listProjects(ctx, raw) { return runListProjects(ports, ctx, raw); },
+    async listSessions(ctx, raw) { return runListSessions(ports, ctx, raw); },
     async readSession(ctx, raw) {
       const input = await target(ctx, parseInput(appReadSessionInputSchema, raw));
       const grant = await accessSession(ctx, "readSession", input.session);
@@ -139,8 +154,7 @@ export function createAppSessionControl(ports: AppSessionControlDependencies): A
         readSessionResultSchema,
         await ports.sessions.readSession(ctx, input, grant),
       );
-      if (result.view !== input.view)
-        throw new SessionControlError("invalid_output", "Owner returned a different read view");
+      assertReadView(result.view, input.view);
       assertOutputSession(
         result.view === "summary" ? result.summary.session : result.session,
         input.session,
@@ -160,9 +174,7 @@ export function createAppSessionControl(ports: AppSessionControlDependencies): A
         createSessionResultSchema,
         await ports.execution.createSession(ctx, input, grant),
       );
-      if (result.session) assertOutputScope(result.session, grant.scope, ctx);
-      if (result.operation && result.session)
-        assertOutputSession(result.operation.session, result.session, ctx);
+      assertCreatedSessionResult(result, grant, ctx);
       return result as CreateSessionResult<AppSessionRef>;
     },
     async forkSession(ctx, raw) {
@@ -172,11 +184,7 @@ export function createAppSessionControl(ports: AppSessionControlDependencies): A
         forkSessionResultSchema,
         await ports.execution.forkSession(ctx, input, grant),
       );
-      if (result.session) {
-        assertOutputScope(result.session, grant.scope, ctx);
-        if (result.session.sessionId === input.session.sessionId)
-          throw new SessionControlError("invalid_output", "Fork must create a new root session");
-      }
+      assertForkedSessionResult(result, input, grant, ctx);
       return result as ForkSessionResult<AppSessionRef>;
     },
     async sendToSession(ctx, raw) {
@@ -186,8 +194,7 @@ export function createAppSessionControl(ports: AppSessionControlDependencies): A
         sendToSessionResultSchema,
         await ports.execution.sendToSession(ctx, input, grant),
       );
-      assertOutputSession(result.session, input.session, ctx);
-      assertOutputSession(result.operation.session, input.session, ctx);
+      assertSentSessionResult(result, input, ctx);
       return result as SendToSessionResult<AppSessionRef>;
     },
     async waitSessions(ctx, raw) {

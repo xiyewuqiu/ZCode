@@ -92,7 +92,7 @@ type StyleItem = { name: string; value: string } | { comment: string };
 const IMPORTANT_RE = /!\s*important\s*$/iu;
 
 /**
- * 面板写的属性 → 会和它抢同一样式的简写 / 分项（pageRuntime 的 RELATED_STYLE_PROPERTIES 是同一份，改时两边一起改）。
+ * 面板写的属性 → 会和它抢同一样式的简写 / 分项（pageRuntime 的 setElementProperties 内联表是同一份，改时两边一起改）。
  * 例：写 background-color 时 background 带 !important、写 padding 时 padding-top 带 !important。
  */
 const RELATED_STYLE_PROPERTIES: Readonly<Record<string, readonly string[]>> = {

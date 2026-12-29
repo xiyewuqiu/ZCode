@@ -52,7 +52,7 @@ const CHUNKS_PER_GUARD = 16;
 const ROWS_PER_GUARD = 512;
 
 /**
- * Context Engine V2 SQLite WAL 持久化存储核心（建表与事务写入）。
+ * 代码索引 SQLite WAL 持久化存储核心（建表与事务写入）。
  */
 export class ContextSqliteStore extends ContextSqliteStoreCore {
   private constructor(

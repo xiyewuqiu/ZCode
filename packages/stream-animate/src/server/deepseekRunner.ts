@@ -1,4 +1,3 @@
-import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunMetrics, RunRequestInput, RunSummary } from "../shared/types.js";
 import { buildFrameScenario, type TimedCharEvent } from "./frameBuckets.js";
@@ -174,7 +173,7 @@ export async function executeDeepseekRun(input: ExecuteRunInput) {
       outputPreview: outputText.slice(0, 600),
       status: "failed",
     });
-    await writeFile(join(runDir, "response.txt"), outputText, "utf-8");
+    await writeResponseText(runDir, outputText);
     await writeRunSummary(runDir, failedRun);
     rawWriter.write({
       at: new Date().toISOString(),

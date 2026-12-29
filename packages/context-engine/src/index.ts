@@ -47,7 +47,7 @@ export { createPromptEnhanceRunner } from "./promptEnhancerRun.js";
 export { enhanceWorkspaceFile, isEnhanceWorkspacePath, type PromptEnhanceSlice } from "./promptEnhancerEvidence.js";
 
 /**
- * 创建独立的 Context Engine V2 实例。
+ * 创建独立的 Context Engine（v3）实例。
  * 每个实例按 workspacePath 管理独立的 SQLite WAL 存储与增量更新状态。
  * canWrite 是 Host/CLI 注入的内部撤销判据，用于阻止已关闭或删除的索引继续写入。
  * 直接使用内核时无需传入，也不依赖工作区开关注册表。

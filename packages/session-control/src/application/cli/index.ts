@@ -39,6 +39,10 @@ import {
 } from "#session-control/domain/reference-scope";
 import {
   authorize,
+  assertCreatedSessionResult,
+  assertForkedSessionResult,
+  assertReadView,
+  assertSentSessionResult,
   parseInput,
   parseOutput,
   resolveTarget,
@@ -87,8 +91,7 @@ export function createCliSessionControl(ports: CliSessionControlDependencies): C
         readSessionResultSchema,
         await ports.sessions.readSession(ctx, input, grant),
       );
-      if (result.view !== input.view)
-        throw new SessionControlError("invalid_output", "Owner returned a different read view");
+      assertReadView(result.view, input.view);
       const returned = result.view === "summary" ? result.summary.session : result.session;
       // 读本机会话库时目标可在其他 workspace；仍要求返回同一会话，不能被替换成别的目标。
       if (ctx.readAnyLocalSession) {
@@ -115,9 +118,7 @@ export function createCliSessionControl(ports: CliSessionControlDependencies): C
         createSessionResultSchema,
         await ports.execution.createSession(ctx, input, grant),
       );
-      if (result.session) assertOutputScope(result.session, grant.scope, ctx);
-      if (result.operation && result.session)
-        assertOutputSession(result.operation.session, result.session, ctx);
+      assertCreatedSessionResult(result, grant, ctx);
       return result as CreateSessionResult<CliSessionRef>;
     },
     async forkSession(ctx, raw) {
@@ -127,11 +128,7 @@ export function createCliSessionControl(ports: CliSessionControlDependencies): C
         forkSessionResultSchema,
         await ports.execution.forkSession(ctx, input, grant),
       );
-      if (result.session) {
-        assertOutputScope(result.session, grant.scope, ctx);
-        if (result.session.sessionId === input.session.sessionId)
-          throw new SessionControlError("invalid_output", "Fork must create a new root session");
-      }
+      assertForkedSessionResult(result, input, grant, ctx);
       return result as ForkSessionResult<CliSessionRef>;
     },
     async sendToSession(ctx, raw) {
@@ -141,8 +138,7 @@ export function createCliSessionControl(ports: CliSessionControlDependencies): C
         sendToSessionResultSchema,
         await ports.execution.sendToSession(ctx, input, grant),
       );
-      assertOutputSession(result.session, input.session, ctx);
-      assertOutputSession(result.operation.session, input.session, ctx);
+      assertSentSessionResult(result, input, ctx);
       return result as SendToSessionResult<CliSessionRef>;
     },
     async waitSessions(ctx, raw) {

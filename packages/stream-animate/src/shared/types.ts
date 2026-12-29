@@ -1,6 +1,19 @@
 export type RunStatus = "running" | "completed" | "failed";
 export type ReasoningEffort = "low" | "medium" | "high";
 
+// 修复原因（2026-12-29）：服务端、CLI 与表单各自复制同一组默认配置，统一由共享模块维护。
+export const DEFAULT_BASE_URL = "https://api.deepseek.com/chat/completions";
+export const DEFAULT_MODEL = "deepseek-v4-pro";
+export const DEFAULT_MAX_TOKENS = 2048;
+export const DEFAULT_TEMPERATURE = 0.2;
+export const DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant.";
+export const DEFAULT_USER_PROMPT = "写个 2000 字的小说关于英雄联盟";
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "high";
+
+export function normalizeReasoningEffort(value: unknown): ReasoningEffort {
+  return value === "low" || value === "medium" || value === "high" ? value : DEFAULT_REASONING_EFFORT;
+}
+
 export interface ChatMessageInput {
   content: string;
   role: "system" | "user" | "assistant";

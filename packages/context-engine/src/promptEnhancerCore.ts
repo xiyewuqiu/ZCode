@@ -26,7 +26,7 @@ import {
 
 /**
  * Host 侧 `PromptEnhancerService` 与 CLI/TUI `createCliPromptEnhancerService` 共用的
- * Prompt Enhancer V2 纯核心（指令模板、策略路由、上下文格式、证据追踪与引用守卫）。
+ * Prompt Enhancer 纯核心（指令模板、策略路由、上下文格式、证据追踪与引用守卫）。
  *
  * 只读上下文工具的决策契约/调用收敛（`promptEnhancerTools.ts`）与流式增量合并
  * （`promptEnhancerStream.ts`）拆到同模块的兄弟文件，这里原样转出，

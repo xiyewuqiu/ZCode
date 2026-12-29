@@ -10,7 +10,12 @@ import {
   type SessionRef,
   type TrustedContext,
 } from "#session-control/contract/common";
-import { assertScope, sameScope } from "#session-control/domain/reference-scope";
+import {
+  assertOutputScope,
+  assertOutputSession,
+  assertScope,
+  sameScope,
+} from "#session-control/domain/reference-scope";
 
 export function parseInput<T>(schema: z.ZodType<T>, input: unknown): T {
   const result = schema.safeParse(input);
@@ -58,6 +63,40 @@ export async function resolveTarget<
 export function assertActive(ctx: { signal?: AbortSignal }): void {
   if (ctx.signal?.aborted)
     throw new SessionControlError("cancelled", "Call cancelled before owner admission");
+}
+// 修复原因（2026-12-29）：CLI 与 App 各自复制同一份创建、分叉、发送和读视图回执校验，统一到边界模块。
+export function assertReadView(actual: "summary" | "messages", expected: "summary" | "messages"): void {
+  if (actual !== expected)
+    throw new SessionControlError("invalid_output", "Owner returned a different read view");
+}
+export function assertCreatedSessionResult(
+  result: { session?: SessionRef; operation?: { session: SessionRef } },
+  grant: AccessGrant,
+  ctx: TrustedContext,
+): void {
+  if (result.session) assertOutputScope(result.session, grant.scope, ctx);
+  if (result.operation && result.session)
+    assertOutputSession(result.operation.session, result.session, ctx);
+}
+export function assertForkedSessionResult(
+  result: { session?: SessionRef },
+  input: { session: SessionRef },
+  grant: AccessGrant,
+  ctx: TrustedContext,
+): void {
+  if (result.session) {
+    assertOutputScope(result.session, grant.scope, ctx);
+    if (result.session.sessionId === input.session.sessionId)
+      throw new SessionControlError("invalid_output", "Fork must create a new root session");
+  }
+}
+export function assertSentSessionResult(
+  result: { session: SessionRef; operation: { session: SessionRef } },
+  input: { session: SessionRef },
+  ctx: TrustedContext,
+): void {
+  assertOutputSession(result.session, input.session, ctx);
+  assertOutputSession(result.operation.session, input.session, ctx);
 }
 export async function authorize<R extends SessionRef, S extends Scope>(
   access: AccessPort<R, S>,

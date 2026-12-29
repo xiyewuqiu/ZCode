@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { MODULE_EXTENSIONS, TS_JS_REWRITES } from "./moduleResolution.js";
 import { dirnamePosix, joinPosix, normalizePosix } from "./paths.js";
 
 /**
@@ -29,35 +30,13 @@ interface TsConfigScope {
 }
 
 export interface WorkspaceConfigResolver {
+  // 修复原因（2026-12-29）：删除从未被实现使用的 resolvePathCandidates 形参，调用方不再传死回调。
   resolveSpecifier(
     fromFile: string,
     specifier: string,
     hasFile: (path: string) => boolean,
-    resolvePathCandidates: (base: string, hasFile: (p: string) => boolean) => string | null,
   ): string | null;
 }
-
-const TS_REWRITES: Readonly<Record<string, readonly string[]>> = {
-  ".js": [".ts", ".tsx", ".d.ts"],
-  ".jsx": [".tsx", ".ts"],
-  ".mjs": [".mts"],
-  ".cjs": [".cts"],
-};
-
-const SOURCE_EXTENSIONS = [
-  ".ts",
-  ".tsx",
-  ".mts",
-  ".cts",
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".py",
-  ".pyi",
-  ".go",
-  ".rs",
-];
 
 function stripJsonComments(input: string): string {
   let out = "";
@@ -172,7 +151,7 @@ function probeCandidate(candidate: string, hasFile: (path: string) => boolean): 
 
   for (const item of candidates) {
     if (hasFile(item)) return item;
-    for (const [fromExt, rewrites] of Object.entries(TS_REWRITES)) {
+    for (const [fromExt, rewrites] of Object.entries(TS_JS_REWRITES)) {
       if (item.endsWith(fromExt)) {
         const stem = item.slice(0, item.length - fromExt.length);
         for (const rewrite of rewrites) {
@@ -180,10 +159,10 @@ function probeCandidate(candidate: string, hasFile: (path: string) => boolean): 
         }
       }
     }
-    for (const ext of SOURCE_EXTENSIONS) {
+    for (const ext of MODULE_EXTENSIONS) {
       if (hasFile(`${item}${ext}`)) return `${item}${ext}`;
     }
-    for (const ext of SOURCE_EXTENSIONS) {
+    for (const ext of MODULE_EXTENSIONS) {
       const idx = joinPosix(item, `index${ext}`);
       if (hasFile(idx)) return idx;
     }
@@ -191,10 +170,7 @@ function probeCandidate(candidate: string, hasFile: (path: string) => boolean): 
   return null;
 }
 
-export async function buildWorkspaceConfigResolver(
-  workspacePath: string,
-  allRelativeFiles: readonly string[],
-): Promise<WorkspaceConfigResolver> {
+function collectConfigPaths(allRelativeFiles: readonly string[]) {
   const packageDirs: string[] = [];
   const tsConfigs: string[] = [];
 
@@ -216,7 +192,10 @@ export async function buildWorkspaceConfigResolver(
     if (!packageDirs.includes(rootCfg) && rootCfg === "package.json") packageDirs.push(rootCfg);
     if (!tsConfigs.includes(rootCfg) && rootCfg === "tsconfig.json") tsConfigs.push(rootCfg);
   }
+  return { packageDirs, tsConfigs };
+}
 
+async function loadPackageAliases(workspacePath: string, packageDirs: readonly string[]) {
   const packagesByName = new Map<string, PackageAliasManifest>();
   const packageByDir = new Map<string, PackageAliasManifest>();
 
@@ -265,7 +244,10 @@ export async function buildWorkspaceConfigResolver(
       }
     }),
   );
+  return { packagesByName, packageByDir };
+}
 
+async function loadTsConfigScopes(workspacePath: string, tsConfigs: readonly string[]) {
   const scopesByDir = new Map<string, TsConfigScope>();
   await Promise.all(
     tsConfigs.slice(0, 120).map(async (tsFile) => {
@@ -296,37 +278,53 @@ export async function buildWorkspaceConfigResolver(
       }
     }),
   );
+  return scopesByDir;
+}
 
-  const findNearestPackage = (fromFile: string): PackageAliasManifest | null => {
-    let dir = dirnamePosix(fromFile);
-    for (let depth = 0; depth < 12; depth += 1) {
-      const normalized = dir === "." ? "" : dir;
-      const pkg = packageByDir.get(normalized);
-      if (pkg) return pkg;
-      if (!normalized) break;
-      dir = dirnamePosix(normalized);
-    }
-    return null;
-  };
+function findNearestPackage(
+  packageByDir: ReadonlyMap<string, PackageAliasManifest>,
+  fromFile: string,
+): PackageAliasManifest | null {
+  let dir = dirnamePosix(fromFile);
+  for (let depth = 0; depth < 12; depth += 1) {
+    const normalized = dir === "." ? "" : dir;
+    const pkg = packageByDir.get(normalized);
+    if (pkg) return pkg;
+    if (!normalized) break;
+    dir = dirnamePosix(normalized);
+  }
+  return null;
+}
 
-  const findNearestTsScopes = (fromFile: string): TsConfigScope[] => {
-    const result: TsConfigScope[] = [];
-    let dir = dirnamePosix(fromFile);
-    for (let depth = 0; depth < 12; depth += 1) {
-      const normalized = dir === "." ? "" : dir;
-      const scope = scopesByDir.get(normalized);
-      if (scope) result.push(scope);
-      if (!normalized) break;
-      dir = dirnamePosix(normalized);
-    }
-    return result;
-  };
+function findNearestTsScopes(
+  scopesByDir: ReadonlyMap<string, TsConfigScope>,
+  fromFile: string,
+): TsConfigScope[] {
+  const result: TsConfigScope[] = [];
+  let dir = dirnamePosix(fromFile);
+  for (let depth = 0; depth < 12; depth += 1) {
+    const normalized = dir === "." ? "" : dir;
+    const scope = scopesByDir.get(normalized);
+    if (scope) result.push(scope);
+    if (!normalized) break;
+    dir = dirnamePosix(normalized);
+  }
+  return result;
+}
+
+export async function buildWorkspaceConfigResolver(
+  workspacePath: string,
+  allRelativeFiles: readonly string[],
+): Promise<WorkspaceConfigResolver> {
+  const { packageDirs, tsConfigs } = collectConfigPaths(allRelativeFiles);
+  const { packagesByName, packageByDir } = await loadPackageAliases(workspacePath, packageDirs);
+  const scopesByDir = await loadTsConfigScopes(workspacePath, tsConfigs);
 
   return {
     resolveSpecifier(fromFile, specifier, hasFile) {
       // 1. Package `#*` subpath imports (e.g. `#src/foo.js`)
       if (specifier.startsWith("#")) {
-        const pkg = findNearestPackage(fromFile);
+        const pkg = findNearestPackage(packageByDir, fromFile);
         if (pkg) {
           for (const [pattern, targets] of pkg.imports) {
             const wildcardMatch = matchPattern(specifier, pattern);
@@ -343,7 +341,7 @@ export async function buildWorkspaceConfigResolver(
       }
 
       // 2. tsconfig paths (`@/*`, `#/*`, etc.)
-      for (const scope of findNearestTsScopes(fromFile)) {
+      for (const scope of findNearestTsScopes(scopesByDir, fromFile)) {
         for (const mapping of scope.mappings) {
           const wildcardMatch = !mapping.wildcard
             ? specifier === mapping.prefix

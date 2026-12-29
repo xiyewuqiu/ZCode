@@ -1,4 +1,13 @@
-import type { RunRequestInput } from "../shared/types.js";
+import {
+  DEFAULT_BASE_URL,
+  DEFAULT_MAX_TOKENS,
+  DEFAULT_MODEL,
+  DEFAULT_SYSTEM_PROMPT,
+  DEFAULT_TEMPERATURE,
+  DEFAULT_USER_PROMPT,
+  normalizeReasoningEffort,
+  type RunRequestInput,
+} from "../shared/types.js";
 import { createRunId } from "./dataStore.js";
 import { executeDeepseekRun } from "./deepseekRunner.js";
 import { getPackageRoot } from "./http.js";
@@ -7,16 +16,16 @@ const options = parseArgs(process.argv.slice(2));
 const now = new Date().toISOString();
 const request: RunRequestInput = {
   apiKey: options.apiKey,
-  baseUrl: options.baseUrl ?? "https://api.deepseek.com/chat/completions",
-  maxTokens: Number.parseInt(options.maxTokens ?? "2048", 10),
+  baseUrl: options.baseUrl ?? DEFAULT_BASE_URL,
+  maxTokens: Number.parseInt(options.maxTokens ?? String(DEFAULT_MAX_TOKENS), 10),
   messages: [
-    { role: "system", content: options.system ?? "You are a helpful assistant." },
-    { role: "user", content: options.prompt ?? "写个 2000 字的小说关于英雄联盟" },
+    { role: "system", content: options.system ?? DEFAULT_SYSTEM_PROMPT },
+    { role: "user", content: options.prompt ?? DEFAULT_USER_PROMPT },
   ],
-  model: options.model ?? "deepseek-v4-pro",
-  reasoningEffort: normalizeEffort(options.reasoningEffort),
+  model: options.model ?? DEFAULT_MODEL,
+  reasoningEffort: normalizeReasoningEffort(options.reasoningEffort),
   stream: true,
-  temperature: Number.parseFloat(options.temperature ?? "0.2"),
+  temperature: Number.parseFloat(options.temperature ?? String(DEFAULT_TEMPERATURE)),
   thinkingEnabled: options.thinking !== "disabled",
 };
 
@@ -59,8 +68,4 @@ function parseArgs(args: string[]) {
     }
   }
   return parsed;
-}
-
-function normalizeEffort(value: string | undefined) {
-  return value === "low" || value === "medium" || value === "high" ? value : "high";
 }

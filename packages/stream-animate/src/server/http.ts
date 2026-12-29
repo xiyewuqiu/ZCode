@@ -4,12 +4,28 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ViteDevServer } from "vite";
-import type { ChatMessageInput, RunRequestInput, RunSummary } from "../shared/types.js";
-import { DATA_DIR_NAME, createRunId, listRuns, readRawLines, readRun, writeRunSummary } from "./dataStore.js";
+import {
+  DEFAULT_BASE_URL,
+  DEFAULT_MAX_TOKENS,
+  DEFAULT_MODEL,
+  DEFAULT_SYSTEM_PROMPT,
+  DEFAULT_TEMPERATURE,
+  DEFAULT_USER_PROMPT,
+  normalizeReasoningEffort,
+  type ChatMessageInput,
+  type RunRequestInput,
+  type RunSummary,
+} from "../shared/types.js";
+import {
+  DATA_DIR_NAME,
+  createRunId,
+  ensureRunDir,
+  listRuns,
+  readRawLines,
+  readRun,
+  writeRunSummary,
+} from "./dataStore.js";
 import { executeDeepseekRun } from "./deepseekRunner.js";
-
-const DEFAULT_BASE_URL = "https://api.deepseek.com/chat/completions";
-const DEFAULT_MODEL = "deepseek-v4-pro";
 
 interface ServerOptions {
   dev: boolean;
@@ -79,9 +95,7 @@ async function handleApiRequest(
     const input = normalizeRunInput(await readJsonBody(request));
     const run = createInitialRun(input);
     activeRuns.set(run.id, run);
-    const runDir = await import("./dataStore.js").then(({ ensureRunDir }) =>
-      ensureRunDir(packageRoot, run.id),
-    );
+    const runDir = await ensureRunDir(packageRoot, run.id);
     await writeRunSummary(runDir, run);
     void executeDeepseekRun({
       onUpdate: (progressRun) => activeRuns.set(progressRun.id, progressRun),
@@ -145,12 +159,12 @@ function normalizeRunInput(value: unknown): RunRequestInput {
   return {
     apiKey: readString(record, "apiKey"),
     baseUrl: readString(record, "baseUrl") || DEFAULT_BASE_URL,
-    maxTokens: readBoundedNumber(record.maxTokens, 16, 8192, 2048),
+    maxTokens: readBoundedNumber(record.maxTokens, 16, 8192, DEFAULT_MAX_TOKENS),
     messages: normalizeMessages(record.messages),
     model: readString(record, "model") || DEFAULT_MODEL,
     reasoningEffort: normalizeReasoningEffort(record.reasoningEffort),
     stream: true,
-    temperature: readBoundedNumber(record.temperature, 0, 2, 0.2),
+    temperature: readBoundedNumber(record.temperature, 0, 2, DEFAULT_TEMPERATURE),
     thinkingEnabled: record.thinkingEnabled !== false,
   };
 }
@@ -158,8 +172,8 @@ function normalizeRunInput(value: unknown): RunRequestInput {
 function normalizeMessages(value: unknown): ChatMessageInput[] {
   if (!Array.isArray(value) || value.length === 0) {
     return [
-      { role: "system" as const, content: "You are a helpful assistant." },
-      { role: "user" as const, content: "写个 2000 字的小说关于英雄联盟" },
+      { role: "system" as const, content: DEFAULT_SYSTEM_PROMPT },
+      { role: "user" as const, content: DEFAULT_USER_PROMPT },
     ];
   }
   return value.flatMap((message) => {
@@ -171,10 +185,6 @@ function normalizeMessages(value: unknown): ChatMessageInput[] {
     const content = readString(message, "content").trim();
     return content ? [{ role, content }] : [];
   });
-}
-
-function normalizeReasoningEffort(value: unknown) {
-  return value === "low" || value === "medium" || value === "high" ? value : "high";
 }
 
 function mergeActiveRuns(storedRuns: RunSummary[]) {

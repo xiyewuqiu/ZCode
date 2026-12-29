@@ -1,10 +1,17 @@
-import type {
-  AppConfig,
-  CreateRunResponse,
-  RawRunResponse,
-  RunListResponse,
-  RunRequestInput,
-  RunSummary,
+import {
+  DEFAULT_BASE_URL,
+  DEFAULT_MAX_TOKENS,
+  DEFAULT_MODEL,
+  DEFAULT_REASONING_EFFORT,
+  DEFAULT_SYSTEM_PROMPT,
+  DEFAULT_TEMPERATURE,
+  DEFAULT_USER_PROMPT,
+  type AppConfig,
+  type CreateRunResponse,
+  type RawRunResponse,
+  type RunListResponse,
+  type RunRequestInput,
+  type RunSummary,
 } from "@/shared/types";
 
 export interface RunFormState {
@@ -21,13 +28,13 @@ export interface RunFormState {
 
 export const DEFAULT_FORM: RunFormState = {
   apiKey: "",
-  baseUrl: "https://api.deepseek.com/chat/completions",
-  maxTokens: 2048,
-  model: "deepseek-v4-pro",
-  prompt: "写个 2000 字的小说关于英雄联盟",
-  reasoningEffort: "high",
-  systemPrompt: "You are a helpful assistant.",
-  temperature: 0.2,
+  baseUrl: DEFAULT_BASE_URL,
+  maxTokens: DEFAULT_MAX_TOKENS,
+  model: DEFAULT_MODEL,
+  prompt: DEFAULT_USER_PROMPT,
+  reasoningEffort: DEFAULT_REASONING_EFFORT,
+  systemPrompt: DEFAULT_SYSTEM_PROMPT,
+  temperature: DEFAULT_TEMPERATURE,
   thinkingEnabled: true,
 };
 

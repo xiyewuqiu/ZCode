@@ -174,7 +174,7 @@ export interface ContextEngineLogger {
 }
 
 export interface ContextEngineOptions {
-  /** 索引缓存目录（V2 存放 context-v2.sqlite）；调用方应统一按 workspaceKeyHash16 隔离。 */
+  /** 索引缓存目录（存放 context-v2.sqlite）；调用方应统一按 workspaceKeyHash16 隔离。 */
   cacheDir?: string;
   maxFiles?: number;
   maxFileBytes?: number;

@@ -8,37 +8,16 @@ import {
   normalizePosix,
 } from "./paths.js";
 import { normalizeIdentifier } from "./tokenizer.js";
+import { MODULE_EXTENSIONS, TS_JS_REWRITES } from "./moduleResolution.js";
 import type { WorkspaceConfigResolver } from "./workspaceConfigResolver.js";
 
 /**
- * 模块说明符解析与全工作区引用图构建（V2）。
+ * 模块说明符解析与全工作区引用图构建。
  *
  * - 优先走 `WorkspaceConfigResolver`（解析 tsconfig `baseUrl`/`paths` 与 package.json `imports`/`exports`）；
  * - 再退回相对路径、TS/JS NodeNext `.js -> .ts` 重写、Go/Python/Rust 语言规则与 Monorepo 约定；
  * - 同步将 AST 提取的调用/类型/JSX 引用解析到目标文件（基于本文件 imports 或唯一导出符号表）。
  */
-
-const MODULE_EXTENSIONS = [
-  ".ts",
-  ".tsx",
-  ".mts",
-  ".cts",
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".py",
-  ".pyi",
-  ".go",
-  ".rs",
-] as const;
-
-const TS_JS_REWRITES: Readonly<Record<string, readonly string[]>> = {
-  ".js": [".ts", ".tsx", ".d.ts"],
-  ".jsx": [".tsx", ".ts"],
-  ".mjs": [".mts"],
-  ".cjs": [".cts"],
-};
 
 const MAX_IMPORT_EDGES = 300_000;
 
@@ -160,9 +139,8 @@ export function resolveImportSpecifier(
   }
 
   if (configResolver) {
-    const configured = configResolver.resolveSpecifier(fromFile, specifier, hasFile, (base, hf) =>
-      resolvePathLike("", base, hf),
-    );
+    // 修复原因（2026-12-29）：resolveSpecifier 实现从未调用第四个候选解析回调，删除死参数与调用方回调。
+    const configured = configResolver.resolveSpecifier(fromFile, specifier, hasFile);
     if (configured) return configured;
   }
 

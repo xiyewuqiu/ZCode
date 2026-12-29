@@ -1,5 +1,5 @@
 /**
- * 中英双语代码与技术文本分词器（V2）。
+ * 中英双语代码与技术文本分词器。
  *
  * - 切分 camelCase / PascalCase / snake_case / kebab-case / dot-case，同时保留复合原词；
  * - 提取中文连续词串与 CJK bigram，让源码注释、报错提示与中文需求描述无缝命中；
