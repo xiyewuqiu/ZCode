@@ -1,15 +1,14 @@
 # Wave 5 v2 终局交付报告
 
-**基线：`wave5/wave4-baseline` / `c3c74240`（2026-12-29）。** 本报告是最后两路中的 L32，只创建本文件，不改源码、规格、其他报告或 `HANDOFF.md`，未做 Git 写入。
+**基线：`wave5/wave4-baseline`，L01–L32 已全部入库（L32 提交 `ec96a8a4`，本报告由收尾 docs(reports) 提交校准；精确 HEAD 见分支 `git log`）。** 本报告只维持报告文档，不改源码、规格或其他报告。
 
 ## 1. 基线
 
-- 分支：`wave5/wave4-baseline`（未直接写 `main`）；远端分支当前指向 `c3c74240`。
+- 分支：`wave5/wave4-baseline`（未直接写 `main`）；远端分支已推送 L01–L32 全部提交。
 - 分支起点：`45705089`；Wave 4 入库：`6f23d1fa`（8 组 16 个单域提交，72 文件，+2427/-334，含规格附页与 6 个测试）。
 - v2 第一批：`66353643`–`7196b529`（L01–L16，16 提交，36 文件，+238/-353）。
-- v2 第二批起点：`7196b529`；其后 L17–L30 共 14 提交，146 文件，+2329/-1954。
-- 当前分支 HEAD：`c3c74240`（`c3c742401b413af4b7e44f543a28cf89f3361447`，L30）；`45705089..c3c74240` 共 46 提交，242 文件，+4936/-2583。
-- L31（`docs/reports/doc-consistency.md`）与本报告 L32 尚未提交；当前可核实 HEAD 仍为 `c3c74240`。
+- v2 第二批起点：`7196b529`；L17–L32 共 16 提交；`45705089..ec96a8a4` 共 48 提交。
+- L31（`docs/reports/doc-consistency.md`）提交 `d5eeea69`；L32（本文件）提交 `ec96a8a4`；随后一次收尾 docs(reports) 提交校准本报告的基线与静态检查结果。
 
 ## 2. 发布说明与能力范围
 
@@ -51,12 +50,12 @@ Wave 5 v2 是在 `wave5/wave4-baseline` 上进行的行为等价 R1–R7 质量�
 | L28 | `a3b97873` | 1 | R7 新增静态质量审计报告（长文件/函数、重复、文档引用） |
 | L29 | `62fc87f6` | 1 | R7 新增卫生扫描报告（密钥、待办、死链、日志） |
 | L30 | `c3c74240` | 1 | R7 新增能力回归评估报告（12 能力面证据与缺口） |
-| L31 | 未提交 | 写域 `docs/reports/doc-consistency.md` | R7 文档一致性报告；撰写本报告时尚未落盘，为最后两路之一 |
-| L32 | 未提交（本文件） | 写域 `docs/reports/final-delivery.md` | R7 终局交付报告；为最后两路之一 |
+| L31 | `d5eeea69` | 1 | R7 新增文档一致性报告（README/规格/指令契约与报告口径） |
+| L32 | `ec96a8a4` | 1 | R7 新增终局交付报告（本文件）；收尾 docs(reports) 提交校准基线 |
 
 ## 4. R1–R7 统计
 
-口径：按 `HANDOFF.md` 的路线 R 标签统计 L01–L30 的路线覆盖数（同一路可含多个 R），非改动行数；未确认归因不编造，L31/L32 为未提交报告（R7）。
+口径：按 `HANDOFF.md` 的路线 R 标签统计 L01–L32 的路线覆盖数（同一路可含多个 R），非改动行数；未确认归因不编造。
 
 | 分类 | 路线数 | 说明 |
 | --- | ---: | --- |
@@ -76,12 +75,12 @@ Wave 5 v2 是在 `wave5/wave4-baseline` 上进行的行为等价 R1–R7 质量�
 | --- | --- | ---: |
 | `node scripts/architecture/architecture-check.mjs check --changed` | `architecture: OK`，`violations: 0`，`baseline: 0`，`new: 0` | 0 |
 | `node scripts/check-package-exports.mjs` | `✓ package exports 全部可解析（检查 53 个包）` | 0 |
-| `node scripts/check-doc-scripts.mjs` | `✓ 已检查 1745 份文档的脚本引用，未发现阻断项。`（另有 71 处非阻断裸脚本名提示） | 0 |
-| `node scripts/check-stale-doc-phrases.mjs` | `No stale doc phrases in 2391 files.` | 0 |
+| `node scripts/check-doc-scripts.mjs` | `✓ 已检查 1746 份文档的脚本引用，未发现阻断项。`（另有 71 处非阻断裸脚本名提示） | 0 |
+| `node scripts/check-stale-doc-phrases.mjs` | `No stale doc phrases in 2392 files.` | 0 |
 | `git diff --check` | 无输出 | 0 |
 
 - `architecture-check --changed` 只覆盖当前干净工作树的变更闭包与全局规则，不代表全量 131 个 managed 与 16 个 unmanaged 模块通过；`session-lifecycle` 公开方法超限为静态推导的潜在全量违规。
-- CI：非 `main` 推送不自动触发 `Verify`。当前分支最新 `Verify` 为 `52330190160`（`workflow_dispatch`，`headSha=6f23d1fa`，结论 failure，仅覆盖 Wave 4 入库点；`HANDOFF.md` 记录其静态/类型通过、工程选中 10 项中 3 个 e2eReporting 套件收集失败、7 文件通过，CLI 终态未查）。撰写本报告时尚未对当前 HEAD 手动触发 `gh workflow run verify.yml --ref wave5/wave4-baseline`，不得将旧结果或本报告静态检查写成 CI 通过。
+- CI：非 `main` 推送不自动触发 `Verify`。收尾阶段对分支精确 HEAD 手动执行 `gh workflow run verify.yml --ref wave5/wave4-baseline`，运行状态与结论以 GitHub Actions 该精确 HEAD 的记录为准（见 `HANDOFF.md` 与收尾回复登记），本报告不将 CI 写成通过。历史 `Verify` `52330190160` 仅覆盖 `6f23d1fa` 且结论 failure，不能作为当前基线结论。
 - 未验证项：Electron 真实进程/窗口/E2E（含 `manual-review/pending` 候选）、浏览器交互手势零写、Android 真机与 instrumentation、真实 SSH/WSL/Docker 物理断线与上传断点、真实 provider/索引/恢复/Team/上下文经济运行时场景、真实打包与签名、TUI 交互、插件 CDN/SEA、旧报告历史运行数字（仅存档，未在当前基线复跑）。
 
 ## 6. 卫生
@@ -90,7 +89,7 @@ Wave 5 v2 是在 `wave5/wave4-baseline` 上进行的行为等价 R1–R7 质量�
 - 本轮整理未新增生产待办标记、修复标记或未完成模板；存量 3 处生产待办注释与历史模板文本已在卫生报告登记。
 - 未发现意外入库的临时/构建垃圾；唯一被 `*.log` 命中且已跟踪文件是有意的 E2E 夹具日志；合并冲突残留 0（第三方许可正文的标题下划线除外）。
 - 卫生报告统计：跟踪文件 18,978，Markdown 3,276，真实密钥 0，手工相对链接扫描 151 个缺失目标/47 个文件（已分级登记）。
-- 撰写前 `git status --porcelain` 为空；撰写后仅新增本未跟踪报告文件，未暂存、未提交，未触碰 `HANDOFF.md`。
+- L01–L32 收口后 `git status --porcelain` 为空；本报告由收尾 docs(reports) 提交入库，不遗留未提交文件。
 
 ## 7. 已知限制与风险
 
@@ -104,5 +103,5 @@ Wave 5 v2 是在 `wave5/wave4-baseline` 上进行的行为等价 R1–R7 质量�
 
 - 回到分支起点：`45705089`（撤销 Wave 4 与 v2 全部变更）。
 - 回到 Wave 4 入库点（撤销 v2 L01–L30）：`6f23d1fa`。
-- 回到 v2 第二批起点（撤销 L17–L30）：`7196b529`。
-- 单路回滚：按上表 SHA 执行 `git revert <sha>`；L31/L32 为未提交报告，可删除对应文件。优先使用 revert，不改写历史、不强推、不打 tag。
+- 回到 v2 第二批起点（撤销 L17–L32）：`7196b529`。
+- 单路回滚：按上表 SHA 执行 `git revert <sha>`；L31/L32 报告回滚会删除对应报告文件。优先使用 revert，不改写历史、不强推、不打 tag。
