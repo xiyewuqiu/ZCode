@@ -1,14 +1,11 @@
-// Sync the built dev plugin into the CLI's plugin cache so the running zcode CLI
+// Sync this plugin package into the ZCode CLI plugin cache so the running CLI
 // (which loads plugins from ~/.zcode/cli/plugins/cache/..., NOT from this repo)
-// picks up skill / MCP / manifest changes without a manual copy.
+// picks up skill / docs / client changes without a manual copy.
 //
-// This closes the last hop of the sync chain:
-//   packages/zcode-cua/plugin  --sync:skill-->  dev plugin (here)  --sync:cache-->  CLI cache
-//
-// The cache dir name (e.g. 0.1.31) is just an install-time cache key; copying newer
-// content (plugin.json says 0.2.0) on top of it is tolerated by the CLI and is exactly
-// what makes a dev skill/MCP edit go live. Run after `pnpm sync:skill` (+ `pnpm build`
-// when the MCP wrapper or skill changed).
+// The cache dir name is just an install-time cache key; copying newer content
+// (plugin.json carries the real version) on top of it is tolerated by the CLI and is
+// exactly what makes a dev plugin edit go live. Run `pnpm sync:cache` from this package
+// after changing skill or client files.
 //
 // Usage:
 //   node scripts/sync-cache.mjs            # auto-resolve cache path from marketplace.json
@@ -73,7 +70,7 @@ async function resolveCacheDir() {
   }
   throw new Error(
     `Could not resolve the zcode-cua CLI cache dir. The plugin does not appear to be ` +
-      `installed — run it once from the zcode UI/TUI to install, then re-run sync:cache. ` +
+      `installed — run it once from the ZCode UI/TUI to install, then re-run sync:cache. ` +
       `(looked in marketplace.json and ${cacheRoot})`,
   );
 }

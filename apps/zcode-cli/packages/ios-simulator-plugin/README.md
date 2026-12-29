@@ -49,7 +49,7 @@ The plugin MCP server name is `ios-simulator`. ZCode normalizes that name for mo
 
 Use stdio for the normal local workflow. HTTP is only useful if you later wrap this package as a long-running daemon shared by multiple clients.
 
-## MVP Scope
+## Scope
 
 - Use Apple's macOS Simulator app for rendering.
 - Create a minimal SwiftUI app when no Xcode project exists.
@@ -113,7 +113,7 @@ TypeScript sources.
 
 ## Extension Points
 
-- `src/providers/ui.ts` owns UI automation backend selection. P0 uses `idb`; future implementations can add XcodeBuildMCP or native Accessibility without changing tool names.
+- `src/providers/ui.ts` owns UI automation backend selection. It uses `idb`; future implementations can add XcodeBuildMCP or native Accessibility without changing tool names.
 - `src/providers/project.ts` owns project discovery and creation.
 - `src/providers/build.ts` owns Xcode build/install/launch orchestration.
 - `src/providers/sim.ts` owns `simctl` device operations.

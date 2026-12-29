@@ -55,7 +55,7 @@ between the model-visible name and the server tool name.
 Use stdio for the normal local workflow. HTTP is only useful if you later wrap
 this package as a long-running daemon shared by multiple clients.
 
-## MVP Scope
+## Scope
 
 - Use Android Emulator's desktop window for rendering.
 - Create a minimal Kotlin + Jetpack Compose app when no Android project exists.
@@ -93,7 +93,7 @@ this package as a long-running daemon shared by multiple clients.
 ## Requirements
 
 - macOS or Windows.
-- Linux is intentionally unsupported in P0; `android_preflight` reports it as an
+- Linux is intentionally unsupported; `android_preflight` reports it as an
   unsupported host.
 - Android Studio or Android command-line tools.
 - Android SDK platform-tools (`adb`).

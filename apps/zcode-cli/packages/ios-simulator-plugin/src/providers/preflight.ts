@@ -58,7 +58,7 @@ export async function preflight() {
     name: "ui backend",
     ok: ui === "none" || ok(idb) || ui === "auto",
     detail: ok(idb) ? `idb ${idb.stdout.trim()}` : `backend=${ui}; idb unavailable`,
-    fix: "P0 build/run/screenshot works without UI backend. Install idb later for tap/swipe/type.",
+    fix: "Build/run/screenshot works without a UI backend. Install idb later for tap/swipe/type.",
   })
 
   return {
@@ -70,7 +70,7 @@ export async function preflight() {
 function readAvailableDevices(value: string) {
   try {
     return parseSimulators(value).filter((item) => item.available)
-  } catch (err) {
+  } catch {
     return []
   }
 }

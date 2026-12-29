@@ -9,9 +9,9 @@ Use this skill when the user wants you to create, modify, build, run, debug, scr
 
 ## ZCode Tool Names
 
-This skill assumes the MCP server is configured in zcode as `android_emulator`. In zcode, MCP tools are exposed to the model as `mcp__android_emulator__<tool>`.
+This skill assumes the MCP server is configured in ZCode as `android_emulator`. In ZCode, MCP tools are exposed to the model as `mcp__android_emulator__<tool>`.
 
-If the server is configured with a different name, use the corresponding visible `mcp__<server>__...` tool names from the active zcode tool list.
+If the server is configured with a different name, use the corresponding visible `mcp__<server>__...` tool names from the active ZCode tool list.
 
 ## Default Workflow
 
@@ -43,7 +43,7 @@ for diagnostics when available. Never execute a workspace adb executable.
 
 ## Tool Notes
 
-- This MVP intentionally uses Android Emulator's own desktop window for rendering. Do not create or expect a custom emulator window.
+- This plugin intentionally uses Android Emulator's own desktop window for rendering. Do not create or expect a custom emulator window.
 - `mcp__android_emulator__android_preflight` is a pure diagnostic check. Use `INSTALL_ENVIRONMENT.md` for guided environment setup when it reports missing dependencies.
 - The target MCP tools accept `serial` for a specific USB device or emulator and `avd` for the fallback emulator to start only when no target is ready. `mcp__android_emulator__android_start_emulator` starts a new GUI emulator and does not reuse existing targets.
 - Android MCP tools provide convenient adb operations, but are optional. Shell can use an installed SDK adb outside the workspace, including operations not covered by MCP. Bash blocks workspace-controlled adb paths; never work around that check using an interpreter or a script wrapper. Normal project builds and scripts remain available.
@@ -76,4 +76,4 @@ When creating or repairing a project manually, make sure these files exist befor
 
 ## Extension Point
 
-The Android backend is deliberately isolated. P0 uses Android SDK tools, ADB/UI Automator, and Gradle. Future backends can map the same public operations to Android Studio semantic tools, a UI Automator helper APK, Appium/uiautomator2, or another automation bridge without changing the skill workflow.
+The Android backend is deliberately isolated. This plugin uses Android SDK tools, ADB/UI Automator, and Gradle. Future backends can map the same public operations to Android Studio semantic tools, a UI Automator helper APK, Appium/uiautomator2, or another automation bridge without changing the skill workflow.

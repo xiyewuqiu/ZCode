@@ -9,9 +9,9 @@ Use this skill when the user wants you to create, modify, build, run, debug, scr
 
 ## ZCode Tool Names
 
-This skill assumes the MCP server is configured in zcode as `ios_simulator`. In zcode, MCP tools are exposed to the model as `mcp__ios_simulator__<tool>`.
+This skill assumes the MCP server is configured in ZCode as `ios_simulator`. In ZCode, MCP tools are exposed to the model as `mcp__ios_simulator__<tool>`.
 
-If the server is configured with a different name, use the corresponding visible `mcp__<server>__...` tool names from the active zcode tool list.
+If the server is configured with a different name, use the corresponding visible `mcp__<server>__...` tool names from the active ZCode tool list.
 
 ## Default Workflow
 
@@ -34,7 +34,7 @@ If the server is configured with a different name, use the corresponding visible
 
 ## Tool Notes
 
-- This MVP intentionally uses Apple's macOS Simulator app for rendering. Do not create or expect a custom simulator window.
+- This plugin intentionally uses Apple's macOS Simulator app for rendering. Do not create or expect a custom simulator window.
 - The MCP tools accept `udid`, `device`, and `runtime` when a specific simulator is needed. Otherwise they choose the booted simulator, then the configured default iPhone device.
 - Keep simulator interactions through MCP tools instead of raw `xcrun` commands unless a tool does not cover the operation.
 - `mcp__ios_simulator__ios_create_app` generates a minimal SwiftUI app suitable for model-driven iteration.
@@ -42,4 +42,4 @@ If the server is configured with a different name, use the corresponding visible
 
 ## Extension Point
 
-The UI backend is deliberately isolated. P0 uses `idb` when installed; future backends can map the same public operations to XcodeBuildMCP, native Accessibility, or another automation bridge without changing the skill workflow.
+The UI backend is deliberately isolated. This plugin uses `idb` when installed; future backends can map the same public operations to XcodeBuildMCP, native Accessibility, or another automation bridge without changing the skill workflow.

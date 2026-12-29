@@ -1,7 +1,7 @@
 /**
  * Computer Use SDK —— 模型可见的 `cua` 对象面（只含 computer 部分，不含 browser）。
  *
- * 设计文档：zcode-cua/docs/refactor-port-specs/2026-09-10-cua-sdk-v3-api.md
+ * 设计文档：docs/cua/producer/2026-09-10-cua-sdk-v3-api.md
  *
  * 三条原则（文档 §1）：
  *   R1 同名同签 —— 公开方法的名字、位置参数顺序、选项键名、返回类型保持冻结。
@@ -978,7 +978,7 @@ export async function setupComputerUseRuntime({ globals }) {
       app_ref: appRef,
       include_screenshot: false,
       disable_diffing: true,
-      // 这棵树不展示给模型（下面 981 行那段注释说明为什么），所以它**不能**被算作
+      // 这棵树不展示给模型（下面“getApp 不展示状态”那段注释说明为什么），所以它**不能**被算作
       // 「模型看到过的树」。不标的后果（2026-09-15 探针实测）：索引位移校验拿当前树
       // 跟当前树自比，必然一致，静默点错元素的保护完全失效。
       tree_shown_to_model: false,

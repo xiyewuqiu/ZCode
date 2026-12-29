@@ -279,7 +279,7 @@ server.registerTool(
   {
     title: "iOS UI Backend Status",
     description:
-      "Report whether the optional UI automation backend is available. P0 uses idb when available.",
+      "Report whether the optional UI automation backend is available. Uses idb when available.",
     inputSchema: {},
   },
   async () => guard(async () => json(await ui.status())),

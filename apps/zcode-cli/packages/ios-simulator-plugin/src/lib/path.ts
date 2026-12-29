@@ -1,9 +1,6 @@
 import { mkdir } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
-
-const PACKAGE_ROOT_FROM_DIST = "../.."
 
 export async function data(...part: string[]): Promise<string> {
   const dir = path.join(process.env.IOS_SIM_PLUGIN_DATA || path.join(os.tmpdir(), "ios-simulator-plugin"), ...part)
