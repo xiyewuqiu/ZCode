@@ -261,7 +261,7 @@ Host 关闭准入 → 提交禁用 → 同步摘下旧实例、停止派发 → 
   TUI `app-index-status.ts`、`packages/services/src/context/**`（列表/生命周期实现）。
 - **C 增强器**：`promptEnhancerCore.ts`、`packages/services/src/prompt-enhancer/**`、
   `usePromptEnhance.ts` / `PromptEnhanceControl.tsx` / `ChatPromptEditor` 预览槽、
-  CLI enhancer runner、TUI `app-prompt-enhance.ts`、工具描述所在 `packages/contracts`。
+  CLI enhancer runner、TUI `app-prompt-enhance.ts`、工具描述所在 `apps/zcode-cli/packages/contracts`。
 - **串行栅栏**：`packages/shared/src/context-engine.ts`、`packages/context-engine/src/contract.ts`、
   `packages/services/src/context/context.ts` 由 M0 单人改完即冻结；后续只读。
 

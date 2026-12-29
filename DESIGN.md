@@ -49,14 +49,12 @@ Avoid:
 
 ### Full-page desktop overlays
 
-Login, Coding Plan upgrade, and Rewards surfaces must keep minimize, maximize/restore,
-and close-window controls reachable at the top right on Windows and Linux. Reuse
-`DesktopWindowControls` and the existing platform CSS variants. Keep the controls
-outside scrolling content and above page decoration, with a non-draggable hit area.
-The embedded website's close-page action remains separate from close-window.
-macOS keeps native traffic lights; ordinary Web and mobile Web hide desktop controls.
-Verify all three surfaces in both themes, including narrow windows, maximize/restore,
-minimize, and close-page versus close-window behavior.
+Full-page desktop overlays must keep minimize, maximize/restore, and close-window controls
+reachable at the top right on Windows and Linux. Reuse `DesktopWindowControls` and the
+existing platform CSS variants. Keep the controls outside scrolling content and above page
+decoration, with a non-draggable hit area. macOS keeps native traffic lights; ordinary Web
+and mobile Web hide desktop controls. Verify overlays in both themes, including narrow
+windows, maximize/restore, minimize, and close-window behavior.
 
 User-facing theme choices are:
 
@@ -75,9 +73,7 @@ Default light and dark CSS variables still exist as fallback foundations, but ne
 - **Icon Blue**: `--color-icon-blue`
   Use for browser-style links and blue icon emphasis that follows the Figma `icon/blue` role. Keep file-type icons on their own descriptor colors.
 - **Icon Purple**: `--color-icon-purple`
-  Use for Highspeed duration emphasis and other UI explicitly mapped to the Figma `icon/purple` role. Do not reuse idle-task or terminal colors directly.
-- **Highspeed Composer Material**: `--color-highspeed-composer-border-idle` with `--color-highspeed-glow-*`
-  Use only for an active Highspeed composer shell. Its stable surface and particle layer are defined by the dedicated Highspeed activation stylesheet and must not leak into ordinary inputs.
+  Use for UI explicitly mapped to the Figma `icon/purple` role. Do not reuse idle-task or terminal colors directly.
 - **Accent Surface**: `--color-accent`
   Use for weak emphasis blocks, selected highlights, and low-intensity branded surfaces.
 - **Background**: `--color-background`
@@ -391,7 +387,7 @@ The following explicit exceptions may retain `rounded-2xl`; do not extend them t
 - **Conversation status floating panel**: the shared shell may retain `rounded-2xl` across collapsed and expanded presentations.
 - **Side Pane full-view floating composer**: in Side Pane full view the main chat input shell floats on its own (no outer frame); the drawer that slides out from behind it and the answer bubble shown above it use `rounded-2xl` to match the shell; the minimized state and the answer bubble's close button are deliberate circles (`rounded-full`).
 - **Toast**: the independent notification shell may retain `rounded-2xl`.
-- **Brand icon backplates**: welcome-screen brand art and plugin-detail icons may retain `rounded-2xl` as part of their icon shape. This is not a general exception for icon buttons or content cards.
+- **Brand icon backplates**: plugin-detail icons may retain `rounded-2xl` as part of their icon shape. This is not a general exception for icon buttons or content cards.
 
 The main composer region, including its context-header layout wrapper, is layout and does not count as a radius level. Its existing decorative radius does not force the actual input shell down a level. This classification alone does not prescribe changing the layout wrapper's decorative radius.
 

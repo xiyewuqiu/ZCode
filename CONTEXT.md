@@ -41,7 +41,7 @@ _Avoid_: 刷新、检查更新（口语可用，文档统一"手动刷新"）
 _Avoid_: 官方 tab、商店 tab
 
 **Community Segment（社区）**:
-官方市场收录的外部维护插件；从 `external_plugins/` 发布为 `publisherType: community`，与用途分类独立。
+官方市场收录的外部维护插件；由插件仓库 `zcode-plugins` 的 `external_plugins/` 发布为 `publisherType: community`，与用途分类独立。
 
 **Personal Segment（个人）**:
 商店列表页的另一分段，展示全部个人来源的目录，按市场分组。
@@ -52,7 +52,7 @@ _Avoid_: 第三方 tab、我的 tab
 _Avoid_: 与 Recommended 混用
 
 **Recommended（推荐）**:
-个人分段顶部的策展区，名单由仓内 `recommendedPlugins.json` 维护（当前推 claude-plugins-official 的精选插件）。仅存在于个人分段。
+`⛔ 已退役`：个人分段顶部的策展区已下线；`packages/ui/src/settings/recommendedPlugins.json` 现在只保留默认个人市场 id（`marketplace`），不再维护插件名单。
 _Avoid_: 与 Featured 混用
 
 **Manage Installed View（插件管理）**:
