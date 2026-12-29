@@ -8,6 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { buildNativeSearchTools } from "./build-native-search-tools.mjs";
 import { packSourceAsDeterministicTarGzip } from "./deterministic-tar-archive.mjs";
+import { readOption } from "./native-search-tools-cli.mjs";
 import { resolveNativeSearchPrebuiltPlan } from "./native-search-tools-config.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -70,14 +71,6 @@ export async function packNativeSearchPrebuiltArtifacts({ prebuiltPlan, artifact
     }
     console.log(`==> Packaged ${artifact.toolId} ${artifact.release} -> ${archivePath}`);
   }
-}
-
-function readOption(name) {
-  const prefix = `--${name}=`;
-  const inline = process.argv.find((arg) => arg.startsWith(prefix));
-  if (inline) return inline.slice(prefix.length);
-  const index = process.argv.indexOf(`--${name}`);
-  return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
 function readJobs() {

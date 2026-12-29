@@ -63,7 +63,17 @@ export async function main(argv = process.argv.slice(2)) {
           reporters: ["default"],
           silent: "passed-only",
         },
-        { server: { watch: null } },
+        {
+          // 修复原因（2026-12-29）：@zcode/e2e-report 的 exports 只指向未构建的 dist-node 产物，
+          // 工程作业不构建工作区包，真实 Node 入口必须与 packages/desktop/tsconfig.e2e.json 的
+          // paths 一致地映射到源码；否则选中 e2eReporting* 工程用例时会在模块解析阶段失败。
+          resolve: {
+            alias: {
+              "@zcode/e2e-report": resolve(root, "packages/e2e-report/src/node/index.ts"),
+            },
+          },
+          server: { watch: null },
+        },
       );
       all = await vitest.globTestSpecifications();
       for (const base of scope.bases) {

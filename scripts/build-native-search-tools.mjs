@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { writeNativeSearchProducerBundleMeta } from "./native-search-tools-bundle-meta.mjs";
+import { readOption } from "./native-search-tools-cli.mjs";
 import {
   normalizeNativeSearchPlatform,
   resolveNativeSearchPrebuiltPlan,
@@ -38,16 +39,6 @@ export function buildNativeSearchTools(options = {}) {
     }),
   );
   return plan;
-}
-
-function readOption(name) {
-  const prefix = `--${name}=`;
-  const inline = process.argv.find((arg) => arg.startsWith(prefix));
-  if (inline) {
-    return inline.slice(prefix.length);
-  }
-  const index = process.argv.indexOf(`--${name}`);
-  return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
 function hasFlag(name) {

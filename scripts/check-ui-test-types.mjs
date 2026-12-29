@@ -2,7 +2,7 @@
 /**
  * 对 UI 浏览器夹具做类型检查，但只在改动触及 UI 包时执行。
  *
- * 背景：packages/ui/tsconfig.json 只 include "src/**"，49 个浏览器夹具在
+ * 背景：packages/ui/tsconfig.json 只 include "src/**"，浏览器夹具在
  * test/browser/manual-review/pending 里，长期不在任何 typecheck / vitest /
  * npm script 的视野内。删功能（conversationShare / offpeak / highspeed /
  * StatusCards）后夹具里指向已删模块的 import 能活整整一年，就是这么烂掉的。

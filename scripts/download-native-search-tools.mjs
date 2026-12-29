@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import { chmodSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -8,19 +7,12 @@ import {
   isNativeSearchBundleCurrent,
   writeNativeSearchBundleMeta,
 } from "./native-search-tools-bundle-meta.mjs";
+import { ensureCachedBinaryExecutable, readOption } from "./native-search-tools-cli.mjs";
 import { resolveNativeSearchPrebuiltPlan } from "./native-search-tools-config.mjs";
 import { verifyNativeSearchBinaryTarget } from "./native-search-tools-verify.mjs";
 import { downloadAndExtractPrebuiltBinary } from "./prebuilt-binary-download.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-
-function ensureCachedBinaryExecutable(binaryPath, targetPlatform) {
-  if (process.platform === "win32" || targetPlatform === "win32") return;
-  if ((statSync(binaryPath).mode & 0o111) !== 0) return;
-
-  // Bugfix：缓存元数据只校验内容，不能让意外丢失的 Unix 可执行权限随 skip 流程继续传递。
-  chmodSync(binaryPath, 0o755);
-}
 
 export async function downloadNativeSearchTools({
   platform = process.env.ZCODE_TARGET_OS || process.platform,
@@ -69,14 +61,6 @@ export async function downloadNativeSearchTools({
 
   console.log(`==> Done! native search tools (${plan.platformKey}) -> ${plan.outputDir}`);
   return plan;
-}
-
-function readOption(name) {
-  const prefix = `--${name}=`;
-  const inline = process.argv.find((arg) => arg.startsWith(prefix));
-  if (inline) return inline.slice(prefix.length);
-  const index = process.argv.indexOf(`--${name}`);
-  return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
 async function main() {

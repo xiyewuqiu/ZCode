@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, writeFile, readFile, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,6 +96,27 @@ test("官方预览与执行一致，不加载无关文件，不改写源码或 i
   assert.equal(await readFile(join(root, "selected"), "utf8"), "yes");
   assert.equal(await git("ls-files", "--stage"), index);
   assert.equal(await readFile(join(root, "source.mjs"), "utf8"), "export const value = 2;");
+});
+
+test("工程解析把 @zcode/e2e-report 对齐到源码入口", async (t) => {
+  const { root, write, git, invoke } = await fixture(t);
+  await mkdir(join(root, "packages/e2e-report/src/node"), { recursive: true });
+  await write(
+    "packages/e2e-report/src/node/index.ts",
+    'export const viewerValue = "source-entry";\n',
+  );
+  await write(
+    "e2e-report.test.mjs",
+    'import { expect, test } from "vitest";\nimport { value } from "./source.mjs";\nimport { viewerValue } from "@zcode/e2e-report";\ntest("e2e report source entry", () => {\n  expect(value).toBe(2);\n  expect(viewerValue).toBe("source-entry");\n});\n',
+  );
+  await git("add", ".");
+  await git("commit", "-m", "e2e report fixture");
+  await write("source.mjs", "export const value = 2;");
+  const preview = await invoke(["--dry-run", "--json"]);
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.deepEqual(paths(preview), ["a.test.mjs", "e2e-report.test.mjs"]);
+  const run = await invoke();
+  assert.equal(run.code, 0, run.stderr + run.stdout);
 });
 
 for (const file of ["vitest.config.mjs", "package.json", "vitest.setup.ts"]) {

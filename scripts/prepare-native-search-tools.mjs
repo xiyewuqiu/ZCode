@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import { chmodSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -8,6 +7,7 @@ import {
   isNativeSearchBundleCurrent,
   writeNativeSearchBundleMeta,
 } from "./native-search-tools-bundle-meta.mjs";
+import { ensureCachedBinaryExecutable, readOption } from "./native-search-tools-cli.mjs";
 import { downloadNativeSearchTools } from "./download-native-search-tools.mjs";
 import {
   resolveNativeSearchArtifactSource,
@@ -18,14 +18,6 @@ import { extractPrebuiltBinary, verifyPrebuiltArchiveSha256 } from "./prebuilt-b
 import { stageNativeSearchNotices } from "./third-party-notices.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-
-function ensureCachedBinaryExecutable(binaryPath, targetPlatform) {
-  if (process.platform === "win32" || targetPlatform === "win32") return;
-  if ((statSync(binaryPath).mode & 0o111) !== 0) return;
-
-  // 缓存元数据只校验内容，不能让意外丢失的 Unix 可执行权限随 skip 流程继续传递。
-  chmodSync(binaryPath, 0o755);
-}
 
 /**
  * native search 预编译工具的唯一准备入口（desktop prepare:native-search、SEA、server-cli、remote 共用）。
@@ -124,14 +116,6 @@ export async function prepareNativeSearchTools({
   await stageNativeSearchNotices(plan);
   console.log(`==> Done! native search tools (${plan.platformKey}) -> ${plan.outputDir}`);
   return plan;
-}
-
-function readOption(name) {
-  const prefix = `--${name}=`;
-  const inline = process.argv.find((arg) => arg.startsWith(prefix));
-  if (inline) return inline.slice(prefix.length);
-  const index = process.argv.indexOf(`--${name}`);
-  return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
 async function main() {

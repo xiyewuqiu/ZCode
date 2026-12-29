@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { readOption } from "./native-search-tools-cli.mjs";
 import { resolveNativeSearchPrebuiltPlan } from "./native-search-tools-config.mjs";
 import {
   packageNativeSearchTools,
@@ -205,14 +206,6 @@ export async function ensureNativeSearchDeps({
   }
   log(`==> Done! native search deps (${plan.platformKey})`);
   return { plan, published };
-}
-
-function readOption(name) {
-  const prefix = `--${name}=`;
-  const inline = process.argv.find((arg) => arg.startsWith(prefix));
-  if (inline) return inline.slice(prefix.length);
-  const index = process.argv.indexOf(`--${name}`);
-  return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
 async function main() {
