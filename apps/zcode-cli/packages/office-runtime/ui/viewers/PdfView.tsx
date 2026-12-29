@@ -17,6 +17,7 @@ import {
   pointOn,
   findAllRanges,
   findTextRange,
+  keepScrollAnchor,
   paintRanges,
   safeExternalUrl,
   scrollToElement,
@@ -251,13 +252,8 @@ export const PdfView = forwardRef<ViewerHandle, ViewerProps>(function PdfView(pr
     revealRanges.current.clear();
     find.current?.ranges.clear();
     paint();
-    if (before && before !== scale) {
-      const ratio = scale / before;
-      container.scrollTo({
-        left: Math.max(0, (fraction.x - PADDING) * ratio + PADDING - anchor.x),
-        top: Math.max(0, (fraction.y - PADDING) * ratio + PADDING - anchor.y),
-      });
-    }
+    if (before && before !== scale)
+      keepScrollAnchor(container, fraction, anchor, scale / before, PADDING);
     observer.current = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {

@@ -5,7 +5,6 @@ import type { PageState, ViewerHandle } from "#ui/viewers/types.ts";
 
 /**
  * 面板快捷键：⌘F、⌘Enter、⌘± / ⌘0、翻页键，以及 Esc 逐层关闭最上层界面。
- * 从 main.tsx 的 Shell 拆出以控制单文件规模，行为与依赖项与拆分前一致。
  */
 export function useShellKeys({
   docRef,

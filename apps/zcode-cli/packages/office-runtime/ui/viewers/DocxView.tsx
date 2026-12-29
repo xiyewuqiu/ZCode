@@ -15,7 +15,8 @@ import {
   pointOn,
   findTextRange,
   installLinkGuard,
-  paintRanges,
+  keepScrollAnchor,
+  paintFindRanges,
   scrollToElement,
   scrollToRange,
   selectionIn,
@@ -197,21 +198,18 @@ export const DocxView = forwardRef<ViewerHandle, ViewerProps>(function DocxView(
     previousScale.current = scale;
     if (natural) callbacks.current.onZoom?.({ mode: zoom.mode, percent: Math.round(scale * 100) });
     if (!scroll || !before || before === scale) return;
-    const ratio = scale / before;
-    const x = scroll.clientWidth / 2;
-    const y = scroll.clientHeight / 2;
-    scroll.scrollTo({
-      left: Math.max(0, (scroll.scrollLeft + x - PADDING) * ratio + PADDING - x),
-      top: Math.max(0, (scroll.scrollTop + y - PADDING) * ratio + PADDING - y),
-    });
+    const anchor = { x: scroll.clientWidth / 2, y: scroll.clientHeight / 2 };
+    keepScrollAnchor(
+      scroll,
+      { x: scroll.scrollLeft + anchor.x, y: scroll.scrollTop + anchor.y },
+      anchor,
+      scale / before,
+      PADDING,
+    );
   }, [scale, natural, zoom.mode]);
 
   function paint() {
-    paintRanges("office-reveal", reveal.current.ranges);
-    const state = find.current;
-    const current = state ? state.ranges[state.current] : undefined;
-    paintRanges("office-find", state ? state.ranges.filter((range) => range !== current) : []);
-    paintRanges("office-find-current", current ? [current] : []);
+    paintFindRanges(reveal.current.ranges, find.current);
   }
 
   useEffect(() => {

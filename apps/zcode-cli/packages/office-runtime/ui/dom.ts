@@ -211,6 +211,17 @@ export function paintRanges(name: string, ranges: Range[]) {
   else highlights.delete(name);
 }
 
+/** Paint the agent's reveal ranges and the find matches (the current match separately). */
+export function paintFindRanges(
+  reveal: Range[],
+  find: { ranges: Range[]; current: number } | null,
+) {
+  paintRanges("office-reveal", reveal);
+  const current = find ? find.ranges[find.current] : undefined;
+  paintRanges("office-find", find ? find.ranges.filter((range) => range !== current) : []);
+  paintRanges("office-find-current", current ? [current] : []);
+}
+
 /**
  * Scroll the viewer's own scroll container so `element` is visible. Never use scrollIntoView: it
  * also scrolls every ancestor (the app shell and the host frames), which pushes the toolbar away.
@@ -238,6 +249,23 @@ function scrollToBox(container: HTMLElement, rect: DOMRect, block: "start" | "ce
   let left = container.scrollLeft;
   if (rect.right > box.right || rect.left < box.left) left += rect.left - box.left - 12;
   container.scrollTo({ top: Math.max(0, top), left: Math.max(0, left), behavior: "smooth" });
+}
+
+/**
+ * Keep `point` (content coordinates: scroll position + viewport offset) under `anchor`
+ * (viewport offset) while the content scales by `ratio`, as viewers do on zoom.
+ */
+export function keepScrollAnchor(
+  container: HTMLElement,
+  point: { x: number; y: number },
+  anchor: { x: number; y: number },
+  ratio: number,
+  padding: number,
+) {
+  container.scrollTo({
+    left: Math.max(0, (point.x - padding) * ratio + padding - anchor.x),
+    top: Math.max(0, (point.y - padding) * ratio + padding - anchor.y),
+  });
 }
 
 /**

@@ -1,6 +1,6 @@
 /**
  * 未嵌入 CJK 字体的字体链（纯函数部分；注册与加载见 cjkFontRuntime.ts，规格见
- * docs/plugins/2026-10-15-office-viewer-builtin-panels-spec.md §5）。
+ * docs/plugins/2026-10-15-office-viewer-builtin-panels-spec.md §6）。
  *
  * pdf.js 对未嵌入字体只找同名系统字体，找不到就退回通用 serif / sans-serif：宋体被画成黑体，
  * GBK 等多字节字体名直接放弃替换。这里按字体名（含多字节解码）与 PDF 的 Serif 标志选出同类的

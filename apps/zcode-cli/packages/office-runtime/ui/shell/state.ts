@@ -11,7 +11,7 @@ import type { Strings } from "#ui/i18n.ts";
 import { CallError } from "#ui/rpc.ts";
 import type { RevealedTarget, SelectionDetail } from "#ui/viewers/types.ts";
 
-// 面板外壳（main.tsx）共用的状态类型与持久化、错误描述等辅助函数，从 main.tsx 拆出以控制单文件规模。
+// 面板外壳（main.tsx）共用的状态类型与持久化、错误描述等辅助函数。
 
 export interface LoadedDoc {
   info: DocumentInfo;

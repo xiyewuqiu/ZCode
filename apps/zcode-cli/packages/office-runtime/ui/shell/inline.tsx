@@ -8,7 +8,7 @@ import type { Failure } from "#ui/shell/state.ts";
 
 /**
  * 内联（对话内嵌）模式的面板：只读预览，点击任意处切到侧栏全屏。
- * 从 main.tsx 的 Shell 拆出以控制单文件规模；查看器元素与各 ref 仍由 Shell 持有并传入。
+ * 查看器元素与各 ref 由 Shell 持有并传入。
  */
 export function InlineShell({
   appRef,

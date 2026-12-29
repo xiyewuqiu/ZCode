@@ -16,7 +16,7 @@ import {
   findAllRanges,
   pointOn,
   findTextRange,
-  paintRanges,
+  paintFindRanges,
   scrollToElement,
   scrollToRange,
   selectionIn,
@@ -272,11 +272,7 @@ export const PptxView = forwardRef<ViewerHandle, ViewerProps>(function PptxView(
   }
 
   function paint() {
-    paintRanges("office-reveal", reveal.current);
-    const state = find.current;
-    const current = state ? state.ranges[state.current] : undefined;
-    paintRanges("office-find", state ? state.ranges.filter((range) => range !== current) : []);
-    paintRanges("office-find-current", current ? [current] : []);
+    paintFindRanges(reveal.current, find.current);
   }
 
   useImperativeHandle(

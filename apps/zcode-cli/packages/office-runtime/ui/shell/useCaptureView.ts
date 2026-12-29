@@ -7,7 +7,7 @@ import type { ViewerHandle } from "#ui/viewers/types.ts";
 
 /**
  * 页面工具 capture_view：Agent 截取面板当前文档的某处画面。
- * 从 main.tsx 的 Shell 拆出以控制单文件规模，行为不变；只在挂载时注册一次，通过 ref 读取最新文档与查看器。
+ * 只在挂载时注册一次，通过 ref 读取最新文档与查看器。
  */
 export function useCaptureView(
   docRef: RefObject<LoadedDoc | null>,

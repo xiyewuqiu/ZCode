@@ -5,7 +5,7 @@ import { type Strings } from "#ui/i18n.ts";
 import { Icon } from "#ui/icons.tsx";
 import type { PageState, ViewerHandle } from "#ui/viewers/types.ts";
 
-// 面板的文档导航与状态界面（抽屉、文件选择、空态、骨架、错误、文件变更提示），从 parts.tsx 拆出以控制单文件规模。
+// 面板的文档导航与状态界面（抽屉、文件选择、空态、骨架、错误、文件变更提示）。
 
 /* ---------------------------------------------------------------- Drawer */
 

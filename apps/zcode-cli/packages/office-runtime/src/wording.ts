@@ -7,7 +7,8 @@ import { PROFILE } from "#office/profile.ts";
  */
 const pick = (items: [DocKind, string][]) =>
   items.filter(([kind]) => DOC_KINDS.includes(kind)).map(([, text]) => text);
-const FORMAT_NAMES = { docx: "Word", xlsx: "Excel", pptx: "PowerPoint", pdf: "PDF" } as const;
+/** Display names shared by the panel and the model-facing wording. */
+export const FORMAT_NAMES = { docx: "Word", xlsx: "Excel", pptx: "PowerPoint", pdf: "PDF" } as const;
 const officeKinds = DOC_KINDS.filter((kind) => kind !== "pdf");
 /** "Office" when the plugin opens all three Office formats, else their own names; then "PDF". */
 const families = [

@@ -11,8 +11,7 @@ export interface FindState {
 export const CLOSED_FIND: FindState = { open: false, query: "", total: null, index: -1 };
 
 /**
- * 面板内查找：输入即搜，Enter / ⇧Enter 在结果间跳转。
- * 从 main.tsx 的 Shell 拆出以控制单文件规模，行为与拆分前一致；setFind 仍交给 Shell，
+ * 面板内查找：输入即搜，Enter / ⇧Enter 在结果间跳转。setFind 交给 Shell，
  * 供载入新文档和 Agent 定位时直接关闭查找。
  */
 export function useFind({

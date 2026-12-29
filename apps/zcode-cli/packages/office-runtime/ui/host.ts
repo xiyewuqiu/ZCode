@@ -52,17 +52,19 @@ type ToolResult = Parameters<NonNullable<App["ontoolresult"]>>[0];
  */
 function createHost() {
   const pageId = crypto.randomUUID();
-  const currentViewId = () =>
-    (
-      app.getHostCapabilities()?.experimental?.["zcode/surface"] as
-        | { stateKey?: string }
-        | undefined
-    )?.stateKey ?? pageId;
   const app = new App(
     { name: SERVER_NAME, version: PLUGIN_VERSION },
     { tools: { listChanged: true }, availableDisplayModes: ["inline", "fullscreen"] },
     { autoResize: false },
   );
+  /** Host-provided key that identifies this panel window across reloads. */
+  const surfaceStateKey = () =>
+    (
+      app.getHostCapabilities()?.experimental?.["zcode/surface"] as
+        | { stateKey?: string }
+        | undefined
+    )?.stateKey;
+  const currentViewId = () => surfaceStateKey() ?? pageId;
   const results: ToolResult[] = [];
   const handlers = new Map<string, PageToolHandler>();
   const waiters = new Set<() => void>();
@@ -122,23 +124,19 @@ function createHost() {
     },
     ready,
     readWindow(): WindowState {
-      const surface = app.getHostCapabilities()?.experimental?.["zcode/surface"] as
-        | { stateKey?: string }
-        | undefined;
-      if (!surface?.stateKey) return {};
+      const key = surfaceStateKey();
+      if (!key) return {};
       try {
-        return readWindowState(localStorage, surface.stateKey);
+        return readWindowState(localStorage, key);
       } catch {
         return {};
       }
     },
     saveWindow(patch: WindowState): void {
-      const surface = app.getHostCapabilities()?.experimental?.["zcode/surface"] as
-        | { stateKey?: string }
-        | undefined;
-      if (!surface?.stateKey) return;
+      const key = surfaceStateKey();
+      if (!key) return;
       try {
-        writeWindowState(localStorage, surface.stateKey, patch);
+        writeWindowState(localStorage, key, patch);
       } catch {
         /* 存储不可用仍可预览。 */
       }

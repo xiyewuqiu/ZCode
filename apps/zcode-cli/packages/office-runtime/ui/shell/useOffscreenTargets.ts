@@ -8,7 +8,7 @@ export interface OffscreenTargets {
 
 /**
  * Agent 标出的目标中不在可视区域内的那些，用于「还有 N 处」提示。
- * 从 main.tsx 的 Shell 拆出以控制单文件规模，行为不变；setOffscreen 交还 Shell 供重置文档状态时清空。
+ * setOffscreen 交还 Shell 供重置文档状态时清空。
  */
 export function useOffscreenTargets(
   canvasRef: RefObject<HTMLDivElement | null>,

@@ -5,7 +5,7 @@ import { baseName, dirName } from "#ui/rpc.ts";
 import { Menu, MenuItem } from "#ui/shell/parts.tsx";
 import type { FitMode } from "#ui/viewers/types.ts";
 
-// 面板标题栏的两个下拉菜单（切换文档、更多操作），从 main.tsx 拆出以控制单文件规模，行为不变。
+// 面板标题栏的两个下拉菜单（切换文档、更多操作）。
 
 export function SwitchMenu({
   t,

@@ -128,7 +128,7 @@ const xlsxWorkerUrl = {
   },
 };
 // pdf.js 画布对未嵌入字体只用同名系统字体或通用族；让它经 ui/cjkFontRuntime.ts 取字体链
-// （中日韩字体回退，规格见 docs/plugins/2026-10-15-office-viewer-builtin-panels-spec.md §5）。
+// （中日韩字体回退，规格见 docs/plugins/2026-10-15-office-viewer-builtin-panels-spec.md §6）。
 const pdfjsCanvasFonts = {
   name: "pdfjs-canvas-fonts",
   setup(builder) {

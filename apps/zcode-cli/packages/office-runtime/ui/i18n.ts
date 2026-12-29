@@ -1,7 +1,7 @@
 import { MAX_FILE_BYTES, DOC_KINDS, extensionList, joinList } from "#office/contract.ts";
 import { PROFILE } from "#office/profile.ts";
+import { FORMAT_NAMES } from "#office/wording.ts";
 
-const FORMAT_NAMES = { docx: "Word", xlsx: "Excel", pptx: "PowerPoint", pdf: "PDF" } as const;
 const formats = DOC_KINDS.map((kind) => FORMAT_NAMES[kind]);
 const has = (kind: (typeof DOC_KINDS)[number]) => DOC_KINDS.includes(kind);
 const passage = has("docx") || has("pdf");
