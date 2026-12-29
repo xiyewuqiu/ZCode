@@ -1,4 +1,3 @@
-import { isRemoteWorkspaceIdentity } from "@zcode/shared";
 import type { RemoteTarget } from "@zcode/shared";
 import { isRemoteSessionResidentTakeoverTarget } from "@/remote-connection-flow/contract.js";
 
@@ -130,11 +129,6 @@ export function isLocalSessionResidentTarget(input: {
   remoteSessionId?: string | null;
   remoteTarget?: RemoteTarget | null;
 }): boolean {
-  const identity = input.workspaceIdentity?.trim();
-  return (
-    input.isDesktop &&
-    !input.remoteSessionId?.trim() &&
-    !input.remoteTarget &&
-    !(identity && isRemoteWorkspaceIdentity(identity))
-  );
+  // 修复原因（2026-12-29）：复用 remote-connection-flow 的单一远端判定，避免两处排除规则漂移。
+  return input.isDesktop && !isRemoteSessionResidentTakeoverTarget(input);
 }
