@@ -198,9 +198,10 @@ function indexConnections(
   return result;
 }
 
-// 修复原因（2026-12-29）：账号 Provider 判定在解析与汇总两处重复，统一复用同一谓词，
-// 避免以后扩展 Account Access 类型时只改一处。
-function isAccountConstrainedProvider(config: ProviderConfig): boolean {
+// 修复原因（2026-12-30）：改为类型谓词，恢复后续分支对 access 的窄化并保持行为不变。
+function isAccountConstrainedProvider(
+  config: ProviderConfig,
+): config is ProviderConfig & { readonly access: ZhipuAccountAccessConfig } {
   return config.access?.type === "zhipu-account";
 }
 
