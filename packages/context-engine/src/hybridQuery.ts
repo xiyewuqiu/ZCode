@@ -33,7 +33,7 @@ import {
   queryMatchingSymbols,
   queryTrigramChunks,
 } from "./sqliteQueries.js";
-import { buildFtsOrMatchQuery, extractTrigramProbes } from "./tokenizer.js";
+import { buildFtsOrMatchQuery, extractTrigramProbes, normalizeIdentifier } from "./tokenizer.js";
 import {
   MAX_LIMIT,
   RRF_K,
