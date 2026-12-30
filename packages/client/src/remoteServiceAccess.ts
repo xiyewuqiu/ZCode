@@ -511,8 +511,8 @@ export class RemoteServiceAccess implements IServiceAccessor {
     // 远端工作区的 project 必须保留 Source 语义；只有显式能力才创建完整窗口目录组。
     if (options.windowProjectDirectory === true) {
       this.windowProjectDirectory = {
-        projectService: channelServiceProxy<IWindowProjectService>(channelClient, IWindowProjectService),
-        remoteProjectService: channelServiceProxy<IWindowRemoteProjectService>(channelClient, IWindowRemoteProjectService),
+        projectService: channelServiceProxy<IProjectService>(channelClient, IWindowProjectService),
+        remoteProjectService: channelServiceProxy<IRemoteProjectService>(channelClient, IWindowRemoteProjectService),
         changesService: channelServiceProxy<IWindowProjectChangesService>(channelClient, IWindowProjectChangesService),
       };
     }
