@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { defineConfig, loadEnv, type Plugin } from "vite";
@@ -150,6 +150,44 @@ function stripViteRequestQuery(id: string) {
   return id.split("?")[0] ?? id;
 }
 
+/**
+ * 修复原因（2026-12-30）：本机无法创建 workspace 软链时 node_modules/@zcode/* 是硬链接副本，
+ * 同一份源码会同时以 node_modules/@zcode/<pkg>/src/** 和仓库源码路径进入打包，形成两份模块实例
+ * （React Context 各一份，Provider 与 hook 对不上，启动即抛 useZCodeIntl 错误）。
+ * 这里把副本折回仓库源码路径；pnpm 软链布局下解析结果已是仓库真实路径，不命中，等价空操作。
+ */
+function collapseWorkspaceHardlinkCopies(repoRoot: string): Plugin {
+  const packageDirs = new Map<string, string>();
+  for (const base of ["packages", "apps/zcode-cli/packages"]) {
+    const root = resolve(repoRoot, base);
+    if (!existsSync(root)) continue;
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const pkgPath = resolve(root, entry.name, "package.json");
+      if (!existsSync(pkgPath)) continue;
+      try {
+        const name = (JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: string }).name;
+        if (name) packageDirs.set(name, resolve(root, entry.name));
+      } catch {
+        // 单个损坏的 package.json 不应中断构建，跳过即可。
+      }
+    }
+  }
+  const pattern = /[\\/]node_modules[\\/](@zcode[\\/][^\\/]+)[\\/](.+)$/u;
+  return {
+    name: "zcode:collapse-workspace-hardlink-copies",
+    enforce: "pre",
+    async resolveId(source, importer, options) {
+      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+      if (!resolved) return null;
+      const match = pattern.exec(resolved.id);
+      if (!match) return null;
+      const dir = packageDirs.get(match[1].replace("\\", "/"));
+      return dir ? resolve(dir, match[2]) : null;
+    },
+  };
+}
+
 function createReactScanDevPlugin(): Plugin {
   const scriptPath = normalizePathForVite(desktopRequire.resolve("react-scan/dist/auto.global.js"));
   return {
@@ -182,6 +220,7 @@ export default defineConfig(({ command, mode }) => {
   const e2eStoreBridgeEnabled =
     env.VITE_ZCODE_E2E_STORE_BRIDGE === "1" || process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1";
   const plugins = [
+    collapseWorkspaceHardlinkCopies(repoRoot),
     createBrowserRuntimeBoundaryPlugin(),
     // 仅开发服务器装配，所有 build 都不注入；后端 ZCODE_ENV 不决定是否开启开发工具。
     ...(command === "serve" && mode !== "production" && env.ZCODE_REACT_SCAN !== "0"
