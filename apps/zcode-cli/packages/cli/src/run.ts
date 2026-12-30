@@ -250,6 +250,8 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
     writeHelp(ctx.stderr);
     return 1;
   }
+  // 修复原因（2026-12-30）：parseCliInvocation 已归并 --disallowed-tools，run 需解构后再传给各执行入口。
+  const { toolDisallowlist } = parsed;
 
   let locale: UiLocale | undefined;
   try {
